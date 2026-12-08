@@ -18,8 +18,8 @@
 
 constexpr bool waitForSerial = true;  // Wait for a serial connection on startup
 constexpr uint32_t waitForSerialTimeoutMs = 5000;
-constexpr bool printTimekeeping = false;  // Print RTC and GNSS status every loop
-constexpr bool printPacketHex = false;    // Print the raw bytes of each received packet in hex
+constexpr bool printTimekeeping = true;  // Print RTC and GNSS status every poll
+constexpr bool printPacketHex = true;    // Print the raw bytes of each received packet in hex
 
 // ---------------------
 // Identity
@@ -64,6 +64,10 @@ constexpr uint8_t rv8803HundredthsReg = 0x10;
 constexpr uint8_t rv8803V1fMask = 0x01;  // Temperature compensation stopped
 constexpr uint8_t rv8803V2fMask = 0x02;  // Time data not valid
 
+// Weekday names, indexed from Monday = 0 to match the weekday register
+constexpr const char *weekdayNames[7] = { "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday" };
+constexpr const char *weekdayNamesShort[7] = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
+
 constexpr uint32_t rtcSyncIntervalMs = 6 * 60 * 60 * 1000;  // Interval between GNSS -> RTC syncs, in milliseconds (6 hours)
 constexpr uint16_t ppsWaitTimeoutMs = 1100;
 
@@ -97,6 +101,9 @@ constexpr uint8_t navPvtDateConfirmedMask = 0x40;  // Payload byte 22, bit 6
 constexpr uint8_t navPvtTimeConfirmedMask = 0x80;  // Payload byte 22, bit 7
 
 constexpr uint32_t maxm10sMaxTimeAccNs = 500;  // Maximum tAcc accepted, in nanoseconds
+constexpr uint32_t gnssPollIntervalMs = 1000;  // Interval between NAV-PVT polls sent to the GNSS, in milliseconds
+constexpr uint32_t navPvtReplyTimeoutMs = 1500;
+constexpr uint32_t gnssCheckIntervalMs = 10;  // How often to check for a NAV-PVT reply while one is pending
 
 // PPS pin connected to ESP32 GPIO 5
 constexpr uint8_t gnssPpsPin = 5;
@@ -119,6 +126,12 @@ enum class SensorError : uint8_t {
   Timeout = 3,
   InvalidValue = 4,
   ChecksumFailed = 5
+};
+
+enum class PollResult : uint8_t {
+  Waiting,
+  Ready,
+  Failed
 };
 
 // ESP-NOW packet, passed from the receive callback to loop()
@@ -195,8 +208,18 @@ uint32_t lastRtcSyncMs = 0;
 volatile uint32_t ppsCount = 0;
 volatile uint32_t lastPpsUs = 0;
 
-// Whether the last GNSS poll succeeded, so a failure is reported once rather than every loop
+// Rtc sync waiting for the next PPS, set up by handleNavPvt(), completed by checkRtcSync()
+bool rtcSyncPending = false;
+UtcDateTime rtcSyncTime{};    // UTC time to write when the next PPS arrives
+uint32_t rtcSyncPpsCount = 0; // ppsCount when the sync was set up
+uint32_t rtcSyncArmedMs = 0;
+
+// Whether the last GNSS poll succeeded, so a failure is reported once rather than every poll
 bool gnssResponding = true;
+
+uint32_t lastGnssPollMs = 0;  // Timestamp of last NAV-PVT poll sent to GNSS
+bool gnssPollPending = false;
+uint32_t lastGnssCheckMs = 0;
 
 QueueHandle_t packetQueue = nullptr;
 
@@ -556,16 +579,13 @@ bool readGnssStream(uint8_t *buffer, uint16_t count) {
   return true;
 }
 
-// Poll the GNSS for a NAV-PVT message, wait for the reply, and check it into `navPvtMsg`
-bool pollNavPvt(uint8_t *navPvtMsg, SensorError &error) {
+// Clear any bytes waiting and send NAV-PVT request to GNSS
+bool startNavPvtPoll(SensorError &error) {
 
-  const uint32_t timeoutMs = 1500;
-  const uint32_t pollIntervalMs = 10;
-
-  uint16_t bytesWaiting = 0;
   error = SensorError::None;
+  uint16_t bytesWaiting = 0;
 
-  // 1. Clear any bytes already waiting, so the reply is first in the stream
+  // Clear any bytes already waiting, so the reply is first in the stream
   if (!readGnssBytesWaiting(bytesWaiting)) {
     error = SensorError::CommunicationFailed;
     return false;
@@ -584,42 +604,47 @@ bool pollNavPvt(uint8_t *navPvtMsg, SensorError &error) {
     bytesWaiting -= bytesToRead;
   }
 
-  // 2. Send the poll request
+  // Send the poll request
   if (!sendUbxMessage(ubxClassNav, ubxIdNavPvt, nullptr, 0)) {
     error = SensorError::CommunicationFailed;
     return false;
   }
 
-  uint32_t sentMs = millis();
+  return true;
+}
 
-  // 3. Wait until the whole reply is waiting, or time out
-  while (bytesWaiting < navPvtMsgLen) {
+// Check whether the NAV-PVT reply has arrived, read and validate it into `navPvtMsg`
+PollResult checkNavPvtReply(uint32_t sentMs, uint8_t *navPvtMsg, SensorError &error) {
 
-    if ((uint32_t)(millis() - sentMs) >= timeoutMs) {
-      error = SensorError::Timeout;
-      return false;
-    }
+  error = SensorError::None;
 
-    delay(pollIntervalMs);
+  uint16_t bytesWaiting = 0;
 
-    if (!readGnssBytesWaiting(bytesWaiting)) {
-      error = SensorError::CommunicationFailed;
-      return false;
-    }
+  if (!readGnssBytesWaiting(bytesWaiting)) {
+    error = SensorError::CommunicationFailed;
+    return PollResult::Failed;
   }
 
-  // 4. Read the reply
+  if (bytesWaiting < navPvtMsgLen) {
+    if ((uint32_t)(millis() - sentMs) >= navPvtReplyTimeoutMs) {
+      error = SensorError::Timeout;
+      return PollResult::Failed;
+    }
+    return PollResult::Waiting;
+  }
+
+  // Read the reply
   if (!readGnssStream(navPvtMsg, navPvtMsgLen)) {
     error = SensorError::CommunicationFailed;
-    return false;
+    return PollResult::Failed;
   }
 
-  // 5. Check it is a NAV-PVT of the expected length, and that it arrived intact
+  // Check it is a NAV-PVT of the expected length, and that it arrived intact
   uint16_t receivedPayloadLen = ((uint16_t)navPvtMsg[5] << 8) | navPvtMsg[4];  // Low byte first
 
   if (navPvtMsg[0] != ubxSync1 || navPvtMsg[1] != ubxSync2 || navPvtMsg[2] != ubxClassNav || navPvtMsg[3] != ubxIdNavPvt || receivedPayloadLen != navPvtPayloadLen) {
     error = SensorError::InvalidValue;
-    return false;
+    return PollResult::Failed;
   }
 
   uint8_t ckA = 0;
@@ -629,10 +654,10 @@ bool pollNavPvt(uint8_t *navPvtMsg, SensorError &error) {
 
   if (ckA != navPvtMsg[navPvtMsgLen - 2] || ckB != navPvtMsg[navPvtMsgLen - 1]) {
     error = SensorError::ChecksumFailed;
-    return false;
+    return PollResult::Failed;
   }
 
-  return true;
+  return PollResult::Ready;
 }
 
 // Move and sort bytes from the NAV-PVT message array into data struct
@@ -678,6 +703,163 @@ bool disableNmea() {
   };
 
   return sendUbxMessage(ubxClassCfg, ubxIdCfgValset, disableNmeaPayload, 9);
+}
+
+// ============================================================
+// TIMEKEEPING
+// ============================================================
+
+// Print the RTC's offset from the most recent PPS pulse
+void printRtcOffset() {
+
+  Serial.println();
+  Serial.println("--- Timekeeping ---");
+
+  uint8_t hundredths = 0;
+
+  Serial.print("RTC offset  : ");
+
+  if (!readI2CRegisters(rv8803Address, rv8803HundredthsReg, &hundredths, 1)) {
+    Serial.println("UNAVAILABLE (read failed)");
+  } else {
+    uint16_t rtcMs = convertFromBcd(hundredths) * 10;
+
+    uint32_t ppsMs = ((micros() - lastPpsUs) / 1000);
+
+    if (ppsCount > 0 && ppsMs < 1000) {
+
+      int32_t diffMs = (int32_t)ppsMs - (int32_t)rtcMs;
+
+      if (diffMs < -500) {
+        diffMs += 1000;
+      }
+      if (diffMs > 500) {
+        diffMs -= 1000;
+      }
+
+      Serial.print(diffMs);
+      Serial.print(" ms (RTC ");
+      Serial.print(rtcMs);
+      Serial.print(" ms, PPS ");
+      Serial.print(ppsMs);
+      Serial.println(" ms)");
+    } else {
+      Serial.print("N/A (no recent PPS, RTC ");
+      Serial.print(rtcMs);
+      Serial.println(" ms)");
+    }
+  }
+}
+
+// Resend the NMEA disable after a failed GNSS poll, reporting only the first failure in a run
+void handleGnssFailure(SensorError error) {
+
+  bool nmeaDisabled = disableNmea();
+
+  // Report only the first failure in a run, so a missing GNSS doesn't fill the log
+  if (gnssResponding) {
+    Serial.print("WARNING: GNSS poll failed (");
+    Serial.print(sensorErrorText(error));
+    Serial.println(")");
+
+    if (!nmeaDisabled) {
+      Serial.println("WARNING: GNSS NMEA disable could not be resent");
+    }
+
+    gnssResponding = false;
+  }
+}
+
+// Decode a NAV-PVT reply, set up an RTC sync when due, and print GNSS status if enabled
+void handleNavPvt(const uint8_t *navPvtMsg) {
+
+  if (!gnssResponding) {
+    Serial.println("GNSS        : Responding again");
+    gnssResponding = true;
+  }
+
+  NavPvtData navPvt{};
+  decodeNavPvt(navPvtMsg, navPvt);
+
+  navPvt.utc.weekday = calculateWeekday(navPvt.utc);
+
+  bool gnssTimeDateAccurate =
+    navPvt.dateValid && navPvt.timeValid && navPvt.utcResolved && (navPvt.timeAccuracyNs <= maxm10sMaxTimeAccNs) && navPvt.gnssFixOk && navPvt.dateConfirmed && navPvt.timeConfirmed;
+
+  bool ppsRecent = ppsCount > 0 && ((micros() - lastPpsUs) / 1000) < 1000;
+
+  if (gnssTimeDateAccurate && (!rtcSynced || (millis() - lastRtcSyncMs) >= rtcSyncIntervalMs) && ppsRecent && navPvt.utc.second <= 58 && !rtcSyncPending) {
+
+    rtcSyncTime = navPvt.utc;
+    rtcSyncTime.second++;
+    rtcSyncPpsCount = ppsCount;
+    rtcSyncArmedMs = millis();
+    rtcSyncPending = true;
+  }
+
+  if (printTimekeeping) {
+    Serial.print("GNSS time   : ");
+    Serial.print(weekdayNamesShort[navPvt.utc.weekday]);
+    Serial.print(" ");
+    printUtcDateTime(navPvt.utc);
+
+    Serial.print("GNSS flags  : date ");
+    Serial.print(navPvt.dateValid ? "Y" : "N");
+    Serial.print(" | time ");
+    Serial.print(navPvt.timeValid ? "Y" : "N");
+    Serial.print(" | resolved ");
+    Serial.print(navPvt.utcResolved ? "Y" : "N");
+    Serial.print(" | fix ");
+    Serial.print(navPvt.gnssFixOk ? "Y" : "N");
+    Serial.print(" | date confirmed ");
+    Serial.print(navPvt.dateConfirmed ? "Y" : "N");
+    Serial.print(" | time confirmed ");
+    Serial.println(navPvt.timeConfirmed ? "Y" : "N");
+
+    Serial.print("GNSS status : ");
+    Serial.print(gnssTimeDateAccurate ? "accurate" : "not accurate");
+    Serial.print(" | tAcc ");
+    Serial.print(navPvt.timeAccuracyNs);
+    Serial.print(" ns | fix type ");
+    Serial.print(navPvt.fixType);
+    Serial.print(" | satellites ");
+    Serial.print(navPvt.numSV);
+    Serial.print(" | PPS count ");
+    Serial.print(ppsCount);
+
+    if (ppsCount > 0) {
+      Serial.print(" | last PPS ");
+      Serial.print((micros() - lastPpsUs) / 1000);
+      Serial.println(" ms ago");
+    } else {
+      Serial.println();
+    }
+  }
+}
+
+// Write a pending RTC sync once the next PPS arrives, or give up after `ppsWaitTimeoutMs`
+void checkRtcSync() {
+
+  if (!rtcSyncPending) {
+    return;
+  }
+
+  if (ppsCount != rtcSyncPpsCount) {
+
+    if (!writeRtcTime(rtcSyncTime)) {
+      Serial.println("WARNING: RTC sync failed");
+    } else {
+      rtcSynced = true;
+      lastRtcSyncMs = millis();
+
+      Serial.print("RTC synced  : ");
+      printUtcDateTime(rtcSyncTime);
+    }
+    rtcSyncPending = false;
+  } else if ((uint32_t)(millis() - rtcSyncArmedMs) >= ppsWaitTimeoutMs) {
+    rtcSyncPending = false;
+    Serial.println("WARNING: RTC sync timed out waiting for PPS");
+  }
 }
 
 // ============================================================
@@ -764,7 +946,7 @@ const char *messageTypeText(uint8_t type) {
 }
 
 // Decode a measurement payload and print its contents, call after checkHeader
-void handleMeasurement(ByteReader &reader) {
+bool handleMeasurement(ByteReader &reader) {
 
   static MeasurementRecord records[maxRecordsPerPacket];
   MeasurementBatch batch{};
@@ -775,7 +957,7 @@ void handleMeasurement(ByteReader &reader) {
     Serial.print("WARNING: Payload rejected (result ");
     Serial.print(payloadResult);
     Serial.println(")");
-    return;
+    return false;
   }
 
   Serial.print("Send time   : ");
@@ -830,6 +1012,7 @@ void handleMeasurement(ByteReader &reader) {
       Serial.println(" °C");
     }
   }
+  return true;
 }
 
 // Print a received packet, check its header and pass it on by message type
@@ -850,7 +1033,7 @@ void handlePacket(const ReceivedPacket &packet) {
   Serial.println(" dBm");
 
   if (printPacketHex) {
-    Serial.print("Hex         : ");
+    Serial.print("Packet hex  : ");
     printHex(packet.payload, packet.length);
   }
 
@@ -898,7 +1081,11 @@ void handlePacket(const ReceivedPacket &packet) {
     } else {
       switch (header.messageType) {
         case messageTypeMeasurement:
-          handleMeasurement(reader);
+          if (handleMeasurement(reader)) {
+            if (!sendAck(peer->mac, header)) {
+              Serial.println("WARNING: ACK failed to send");
+            }
+          }
           break;
         default:
           Serial.println("WARNING: Message type not supported");
@@ -977,6 +1164,35 @@ const char *startEspNow() {
   }
 
   return "Listening";
+}
+
+// Build an ACK for the packet described by header and send it to destinationMac
+bool sendAck(const uint8_t *destinationMac, const PacketHeader &header) {
+
+  uint8_t buffer[headerSize + ackNackPayloadSize];
+
+  ByteWriter writer = { buffer, sizeof(buffer), 0, false };
+
+  if (!writeAck(writer, nodeId, sessionId, nextMessageId, header.senderSessionId, header.messageId)) {
+    return false;
+  }
+
+  if (esp_now_send(destinationMac, buffer, writer.position) != ESP_OK) {
+    return false;
+  }
+
+  Serial.print("ACK         : Sent (message ");
+  Serial.print(nextMessageId);
+  Serial.println(")");
+
+  if (printPacketHex) {
+    Serial.print("ACK hex     : ");
+    printHex(buffer, writer.position);
+  }
+
+  nextMessageId++;
+
+  return true;
 }
 
 // ============================================================
@@ -1104,9 +1320,6 @@ uint8_t calculateWeekday(const UtcDateTime &datetime) {
 
   return (daysSince2000 + 5) % 7;
 }
-
-const char *weekdayNames[7] = { "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday" };
-const char *weekdayNamesShort[7] = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
 
 // ============================================================
 // SETUP
@@ -1279,6 +1492,13 @@ void setup() {
 void loop() {
 
   // ----------------------------------------------------------
+  // RTC SYNC
+  // ----------------------------------------------------------
+
+  // Sync RTC as soon as possible after most a PPS
+  checkRtcSync();
+
+  // ----------------------------------------------------------
   // ESP-NOW PACKETS
   // ----------------------------------------------------------
 
@@ -1291,155 +1511,52 @@ void loop() {
   }
 
   // ----------------------------------------------------------
-  // RTC OFFSET FROM PPS
+  // GNSS AND TIMEKEEPING
   // ----------------------------------------------------------
 
-  if (printTimekeeping) {
+  // Only start a new poll once the last one has finished
+  if (!gnssPollPending) {
+    if ((uint32_t)(millis() - lastGnssPollMs) >= gnssPollIntervalMs) {
+      lastGnssPollMs = millis();
 
-    Serial.println();
-    Serial.println("--- Timekeeping ---");
-
-    uint8_t hundredths = 0;
-
-    Serial.print("RTC offset  : ");
-
-    if (!readI2CRegisters(rv8803Address, rv8803HundredthsReg, &hundredths, 1)) {
-      Serial.println("UNAVAILABLE (read failed)");
-    } else {
-      uint16_t rtcMs = convertFromBcd(hundredths) * 10;
-
-      uint32_t ppsMs = ((micros() - lastPpsUs) / 1000);
-
-      if (ppsCount > 0 && ppsMs < 1000) {
-
-        int32_t diffMs = (int32_t)ppsMs - (int32_t)rtcMs;
-
-        if (diffMs < -500) {
-          diffMs += 1000;
-        }
-        if (diffMs > 500) {
-          diffMs -= 1000;
-        }
-
-        Serial.print(diffMs);
-        Serial.print(" ms (RTC ");
-        Serial.print(rtcMs);
-        Serial.print(" ms, PPS ");
-        Serial.print(ppsMs);
-        Serial.println(" ms)");
-      } else {
-        Serial.print("N/A (no recent PPS, RTC ");
-        Serial.print(rtcMs);
-        Serial.println(" ms)");
+      if (printTimekeeping) {
+        printRtcOffset();
       }
+
+      SensorError gnssError = SensorError::None;
+
+      if (startNavPvtPoll(gnssError)) {
+        gnssPollPending = true;
+        lastGnssCheckMs = millis();
+      } else {
+        handleGnssFailure(gnssError);
+      }
+    }
+  } else if ((uint32_t)(millis() - lastGnssCheckMs) >= gnssCheckIntervalMs) {
+
+    // A poll is waiting for its reply, so check for it every `gnssCheckIntervalMs`
+
+    lastGnssCheckMs = millis();
+
+    uint8_t navPvtMsg[navPvtMsgLen];
+    SensorError gnssError = SensorError::None;
+
+    PollResult result = checkNavPvtReply(lastGnssPollMs, navPvtMsg, gnssError);
+
+    switch (result) {
+
+      case PollResult::Waiting:
+        break;
+
+      case PollResult::Ready:
+        gnssPollPending = false;
+        handleNavPvt(navPvtMsg);
+        break;
+
+      case PollResult::Failed:
+        gnssPollPending = false;
+        handleGnssFailure(gnssError);
+        break;
     }
   }
-
-  // ----------------------------------------------------------
-  // GNSS NAV-PVT
-  // ----------------------------------------------------------
-
-  uint8_t navPvtMsg[navPvtMsgLen];
-  SensorError gnssError = SensorError::None;
-
-  // Poll the GNSS for the time, sync the RTC to it when due, and print its status if enabled
-  if (!pollNavPvt(navPvtMsg, gnssError)) {
-
-    bool nmeaDisabled = disableNmea();
-
-    // Report only the first failure in a run, so a missing GNSS doesn't fill the log
-    if (gnssResponding) {
-      Serial.print("WARNING: GNSS poll failed (");
-      Serial.print(sensorErrorText(gnssError));
-      Serial.println(")");
-
-      if (!nmeaDisabled) {
-        Serial.println("WARNING: GNSS NMEA disable could not be resent");
-      }
-
-      gnssResponding = false;
-    }
-  } else {
-
-    if (!gnssResponding) {
-      Serial.println("GNSS        : Responding again");
-      gnssResponding = true;
-    }
-
-    NavPvtData navPvt{};
-    decodeNavPvt(navPvtMsg, navPvt);
-
-    navPvt.utc.weekday = calculateWeekday(navPvt.utc);
-
-    bool gnssTimeDateAccurate =
-      navPvt.dateValid && navPvt.timeValid && navPvt.utcResolved && (navPvt.timeAccuracyNs <= maxm10sMaxTimeAccNs) && navPvt.gnssFixOk && navPvt.dateConfirmed && navPvt.timeConfirmed;
-
-    bool ppsRecent = ppsCount > 0 && ((micros() - lastPpsUs) / 1000) < 1000;
-
-    if (gnssTimeDateAccurate && (!rtcSynced || (millis() - lastRtcSyncMs) >= rtcSyncIntervalMs) && ppsRecent && navPvt.utc.second <= 58) {
-
-      UtcDateTime rtcSyncTime = navPvt.utc;
-      rtcSyncTime.second++;
-
-      uint32_t ppsCountBefore = ppsCount;
-      uint32_t waitStartMs = millis();
-
-      while (ppsCount == ppsCountBefore && (uint32_t)(millis() - waitStartMs) < ppsWaitTimeoutMs) {
-      }
-
-      if (ppsCount != ppsCountBefore) {
-        if (!writeRtcTime(rtcSyncTime)) {
-          Serial.println("WARNING: RTC sync failed");
-        } else {
-          rtcSynced = true;
-          lastRtcSyncMs = millis();
-          Serial.print("RTC synced  : ");
-          printUtcDateTime(rtcSyncTime);
-        }
-      } else {
-        Serial.println("WARNING: RTC sync timed out waiting for PPS");
-      }
-    }
-
-    if (printTimekeeping) {
-      Serial.print("GNSS time   : ");
-      Serial.print(weekdayNamesShort[navPvt.utc.weekday]);
-      Serial.print(" ");
-      printUtcDateTime(navPvt.utc);
-
-      Serial.print("GNSS flags  : date ");
-      Serial.print(navPvt.dateValid ? "Y" : "N");
-      Serial.print(" | time ");
-      Serial.print(navPvt.timeValid ? "Y" : "N");
-      Serial.print(" | resolved ");
-      Serial.print(navPvt.utcResolved ? "Y" : "N");
-      Serial.print(" | fix ");
-      Serial.print(navPvt.gnssFixOk ? "Y" : "N");
-      Serial.print(" | date confirmed ");
-      Serial.print(navPvt.dateConfirmed ? "Y" : "N");
-      Serial.print(" | time confirmed ");
-      Serial.println(navPvt.timeConfirmed ? "Y" : "N");
-
-      Serial.print("GNSS status : ");
-      Serial.print(gnssTimeDateAccurate ? "accurate" : "not accurate");
-      Serial.print(" | tAcc ");
-      Serial.print(navPvt.timeAccuracyNs);
-      Serial.print(" ns | fix type ");
-      Serial.print(navPvt.fixType);
-      Serial.print(" | satellites ");
-      Serial.print(navPvt.numSV);
-      Serial.print(" | PPS count ");
-      Serial.print(ppsCount);
-
-      if (ppsCount > 0) {
-        Serial.print(" | last PPS ");
-        Serial.print((micros() - lastPpsUs) / 1000);
-        Serial.println(" ms ago");
-      } else {
-        Serial.println();
-      }
-    }
-  }
-
-  delay(1000);
 }
