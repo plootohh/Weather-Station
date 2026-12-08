@@ -1,0 +1,1117 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <sys/time.h>
+#include <Petrel.h>
+#include <PetrelReadings.h>
+#include <bootloader_random.h>
+
+// ============================================================
+// CONFIGURATION
+// ============================================================
+
+// ---------------------
+// Development controls
+// ---------------------
+
+constexpr bool enableDeepSleep = true;  // Deep sleep between measurements
+constexpr bool waitForSerial = false;   // Wait for a serial connection on startup
+constexpr uint32_t waitForSerialTimeoutMs = 2000;
+
+// ---------------------
+// Identity
+// ---------------------
+
+constexpr uint16_t nodeId = 2;  // Petrel node ID, unique per node
+
+// ---------------------
+// Timing
+// ---------------------
+
+constexpr uint32_t measurementIntervalMs = 10000;
+constexpr uint8_t batchSize = 3;  // Readings stored before each transmission
+
+constexpr uint32_t bootAllowanceMs = 100;
+constexpr uint32_t wakeMarginMs = waitForSerial ? (waitForSerialTimeoutMs + bootAllowanceMs) : bootAllowanceMs;  // Time reserved before each deadline for waking and booting
+
+// ---------------------
+// TMP119 (temperature)
+// ---------------------
+
+constexpr uint8_t tmp119Address = 0x48;
+
+// Registers
+constexpr uint8_t tmp119TemperatureReg = 0x00;
+constexpr uint8_t tmp119ConfigReg = 0x01;
+constexpr uint8_t tmp119DeviceIdReg = 0x0F;
+
+// Register values
+constexpr uint16_t tmp119ExpectedId = 0x2117;
+constexpr uint16_t tmp119Shutdown8xConfig = 0x0620;    // Shutdown mode, 8x averaging
+constexpr uint16_t tmp119OneShot8xConfig = 0x0E20;     // One-shot conversion, 8x averaging
+constexpr uint16_t tmp119DataReadyMask = 0x2000;       // Configuration register bit 13
+constexpr uint16_t tmp119ModeAvgMask = 0x0C60;         // MOD (bits 11-10) and AVG (bits 6-5)
+constexpr uint16_t tmp119Shutdown8xExpected = 0x0420;  // MOD = shutdown, AVG = 8x
+
+// ---------------------
+// SHT45 (humidity)
+// ---------------------
+
+constexpr uint8_t sht45Address = 0x44;
+
+// Commands
+constexpr uint8_t sht45MeasureCommand = 0xFD;  // High-precision measurement
+constexpr uint8_t sht45SerialCommand = 0x89;   // Read serial number
+
+constexpr uint32_t sht45ConversionMs = 10;
+
+// ---------------------
+// ESP-NOW
+// ---------------------
+
+constexpr uint8_t espNowChannel = 6;
+
+constexpr uint8_t hubMac[6] = {
+  0x68, 0xEE, 0x8F, 0xD8, 0xEF, 0x94
+};
+
+// ============================================================
+// TYPES
+// ============================================================
+
+// Petrel status codes, do not renumber or reorder
+enum class SensorError : uint8_t {
+  None = 0,
+  NotInitialised = 1,
+  CommunicationFailed = 2,
+  Timeout = 3,
+  InvalidValue = 4,
+  ChecksumFailed = 5
+};
+
+const char *sensorErrorText(SensorError error) {
+  switch (error) {
+    case SensorError::None:
+      return "None";
+    case SensorError::NotInitialised:
+      return "Not initialised";
+    case SensorError::CommunicationFailed:
+      return "Communication failed";
+    case SensorError::Timeout:
+      return "Timeout";
+    case SensorError::InvalidValue:
+      return "Invalid value";
+    case SensorError::ChecksumFailed:
+      return "Checksum failed";
+    default:
+      return "Unknown error";
+  }
+}
+
+// One measurement cycle's readings
+struct SensorNodeReading {
+  uint32_t sequence;
+  int16_t tmp119Raw;
+  uint16_t sht45HumidityRaw;
+  uint16_t sht45TemperatureRaw;
+
+  bool tmp119Valid;
+  bool sht45Valid;
+
+  SensorError tmp119Error;
+  SensorError sht45Error;
+
+  uint64_t timestampMs;
+  bool timestampValid;
+};
+
+// Diagnostic statistics
+struct NodeDiagnostics {
+  uint32_t totalCycles;
+  uint32_t temperatureSuccesses;
+  uint32_t temperatureFailures;
+  uint32_t humiditySuccesses;
+  uint32_t humidityFailures;
+  uint32_t tmp119InitFailures;
+  uint32_t sht45InitFailures;
+  uint32_t missedDeadlines;
+};
+
+// ============================================================
+// GLOBAL STATE
+// ============================================================
+
+// Sensor availability
+bool tmp119Ready = false;
+bool sht45Ready = false;
+
+// Last TMP119 measurement error message
+const char *tmp119MeasurementError = nullptr;
+
+// Radio state
+bool espNowActive = false;
+QueueHandle_t deliveryStatusQueue = nullptr;
+
+// Retained across deep sleep
+RTC_DATA_ATTR uint64_t nextMeasurementMs = 0;
+RTC_DATA_ATTR NodeDiagnostics diagnostics{};
+RTC_DATA_ATTR SensorNodeReading batch[batchSize];
+RTC_DATA_ATTR uint8_t batchCount = 0;
+RTC_DATA_ATTR uint64_t sessionId = 0;
+RTC_DATA_ATTR uint32_t nextMessageId = 1;
+RTC_DATA_ATTR uint32_t nextSequence = 1;
+
+// ============================================================
+// TMP119
+// ============================================================
+
+// Read a 16-bit register from the TMP119
+bool readTmp119Register16(uint8_t reg, uint16_t &value) {
+
+  Wire.beginTransmission(tmp119Address);
+  Wire.write(reg);
+
+  uint8_t error = Wire.endTransmission(false);
+
+  if (error != 0) {
+    return false;
+  }
+
+  uint8_t received = Wire.requestFrom(tmp119Address, (uint8_t)2);
+
+  if (received != 2) {
+    return false;
+  }
+
+  uint8_t highByte = Wire.read();
+  uint8_t lowByte = Wire.read();
+
+  value = ((uint16_t)highByte << 8) | lowByte;
+
+  return true;
+}
+
+// Write a 16-bit value to a TMP119 register
+bool writeTmp119Register16(uint8_t reg, uint16_t value) {
+
+  Wire.beginTransmission(tmp119Address);
+  Wire.write(reg);
+
+  Wire.write((uint8_t)(value >> 8));
+  Wire.write((uint8_t)(value & 0xFF));
+
+  return Wire.endTransmission() == 0;
+}
+
+// Take a one-shot temperature measurement and return the raw signed result
+bool measureTemperature(int16_t &temperatureRaw, SensorError &error) {
+
+  const uint32_t timeoutMs = 500;
+  const uint32_t pollIntervalMs = 10;
+
+  tmp119MeasurementError = nullptr;
+  error = SensorError::None;
+
+  // Start a one-shot conversion with 8x averaging
+  if (!writeTmp119Register16(tmp119ConfigReg, tmp119OneShot8xConfig)) {
+    tmp119MeasurementError = "Failed to start conversion";
+    error = SensorError::CommunicationFailed;
+    return false;
+  }
+
+  uint32_t startMs = millis();
+
+  // Allow initial conversion time
+  delay(125);
+
+  // Poll for data-ready until timeout
+  while ((uint32_t)(millis() - startMs) < timeoutMs) {
+
+    uint16_t configuration = 0;
+
+    if (!readTmp119Register16(tmp119ConfigReg, configuration)) {
+      tmp119MeasurementError = "Configuration read failed";
+      error = SensorError::CommunicationFailed;
+      return false;
+    }
+
+    if ((configuration & tmp119DataReadyMask) != 0) {
+
+      uint16_t registerValue = 0;
+
+      if (!readTmp119Register16(tmp119TemperatureReg, registerValue)) {
+        tmp119MeasurementError = "Temperature register read failed";
+        error = SensorError::CommunicationFailed;
+        return false;
+      }
+
+      // Preserve the native signed 16-bit temperature value
+      temperatureRaw = (int16_t)registerValue;
+
+      return true;
+    }
+
+    delay(pollIntervalMs);
+  }
+
+  tmp119MeasurementError = "Conversion timed out";
+  error = SensorError::Timeout;
+  return false;
+}
+
+// ============================================================
+// SHT45
+// ============================================================
+
+// Calculate the SHT45 CRC-8 checksum for its 2 data bytes
+uint8_t calculateSht45CRC(const uint8_t *data) {
+
+  uint8_t crc = 0xFF;  // Initial value from datasheet
+
+  for (uint8_t i = 0; i < 2; i++) {
+
+    crc ^= data[i];
+
+    // Process each bit using the polynomial from the datasheet (0x31)
+    for (uint8_t bit = 0; bit < 8; bit++) {
+      if (crc & 0x80) {
+        crc = (uint8_t)((crc << 1) ^ 0x31);
+      } else {
+        crc = (uint8_t)(crc << 1);
+      }
+    }
+  }
+
+  return crc;
+}
+
+// Send a command and return its checksum-verified response words (the first word is optional: pass nullptr to skip it)
+bool readSht45Words(
+  uint8_t command,
+  uint16_t *firstWord,
+  uint16_t &secondWord,
+  SensorError &error) {
+
+  error = SensorError::None;
+
+  // Send the command
+  Wire.beginTransmission(sht45Address);
+  Wire.write(command);
+
+  if (Wire.endTransmission() != 0) {
+    error = SensorError::CommunicationFailed;
+    return false;
+  }
+
+  // Allow the sensor time to complete the command
+  delay(sht45ConversionMs);
+
+  // Request the complete 6-byte response: word, CRC, word, CRC
+  uint8_t received = Wire.requestFrom(sht45Address, (uint8_t)6);
+
+  if (received != 6) {
+    error = SensorError::CommunicationFailed;
+    return false;
+  }
+
+  uint8_t data[6];
+
+  for (uint8_t i = 0; i < 6; i++) {
+    data[i] = (uint8_t)Wire.read();
+  }
+
+  // Verify the second word's checksum, and the first word's if it was requested
+  if (calculateSht45CRC(&data[3]) != data[5] || (firstWord != nullptr && calculateSht45CRC(&data[0]) != data[2])) {
+    error = SensorError::ChecksumFailed;
+    return false;
+  }
+
+  // Assemble the first word only when requested
+  if (firstWord != nullptr) {
+    *firstWord = ((uint16_t)data[0] << 8) | data[1];
+  }
+
+  secondWord = ((uint16_t)data[3] << 8) | data[4];
+
+  return true;
+}
+
+// Take a high-precision measurement and return the raw temperature and humidity words
+bool measureSht45(uint16_t &temperatureRaw, uint16_t &humidityRaw, SensorError &error) {
+
+  return readSht45Words(sht45MeasureCommand, &temperatureRaw, humidityRaw, error);
+}
+
+// ============================================================
+// TIMEKEEPING
+// ============================================================
+
+// Read the sensor clock in milliseconds
+bool readSensorClockMs(uint64_t &timestampMs) {
+
+  struct timeval now {};
+
+  if (gettimeofday(&now, nullptr) != 0) {
+    return false;
+  }
+
+  if (now.tv_sec < 0) {
+    return false;
+  }
+
+  timestampMs = (uint64_t)now.tv_sec * 1000ULL + (uint64_t)now.tv_usec / 1000ULL;
+
+  return true;
+}
+
+// Wait until the next measurement deadline, setting the first deadline if none exists
+bool waitForMeasurementDeadline() {
+
+  uint64_t nowMs = 0;
+
+  if (!readSensorClockMs(nowMs)) {
+    return false;
+  }
+
+  // Establish initial measurement deadline
+  if (nextMeasurementMs == 0) {
+    nextMeasurementMs = nowMs;
+  }
+
+  while (nowMs < nextMeasurementMs) {
+
+    uint64_t waitMs = nextMeasurementMs - nowMs;
+
+    // Protect against an invalid waiting duration
+    if (waitMs > measurementIntervalMs) {
+      return false;
+    }
+
+    delay((uint32_t)waitMs);
+
+    // Check the clock again after waiting
+    if (!readSensorClockMs(nowMs)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// Move the deadline forward by whole intervals until it is in the future, counting any missed
+bool advanceMeasurementDeadline() {
+
+  uint64_t nowMs = 0;
+
+  if (!readSensorClockMs(nowMs) || nextMeasurementMs == 0) {
+    return false;
+  }
+
+  do {
+    nextMeasurementMs += measurementIntervalMs;
+
+    if (nextMeasurementMs <= nowMs) {
+      diagnostics.missedDeadlines++;
+    }
+  } while (nextMeasurementMs <= nowMs);
+
+  return true;
+}
+
+// Work out how long to deep sleep, leaving wakeMarginMs before the next deadline
+bool calculateSleepDurationMs(uint32_t &sleepMs) {
+
+  uint64_t nowMs = 0;
+
+  if (!readSensorClockMs(nowMs) || nextMeasurementMs == 0) {
+    return false;
+  }
+
+  // Deadline already reached or passed
+  if (nowMs >= nextMeasurementMs) {
+    sleepMs = 0;
+    return true;
+  }
+
+  uint64_t remainingMs = nextMeasurementMs - nowMs;
+
+  // Protect against an invalid deadline
+  if (remainingMs > measurementIntervalMs) {
+    return false;
+  }
+
+  // Too little time left to justify deep sleep
+  if (remainingMs <= wakeMarginMs) {
+    sleepMs = 0;
+    return true;
+  }
+
+  // Reserve time for waking and initialisation
+  sleepMs = (uint32_t)(remainingMs - wakeMarginMs);
+
+  return true;
+}
+
+// ============================================================
+// SESSION
+// ============================================================
+
+// Generate a random session ID
+uint64_t generateSessionId() {
+
+  bootloader_random_enable();
+
+  uint64_t id = 0;
+  do {
+
+    id = ((uint64_t)esp_random() << 32) | esp_random();
+  } while (id == 0);
+
+  bootloader_random_disable();
+
+  return id;
+}
+
+// ============================================================
+// PETREL
+// ============================================================
+
+// Build a measurement packet from the current batch
+bool buildMeasurementPacket(ByteWriter &writer) {
+
+  static MeasurementRecord records[batchSize];
+
+  for (uint8_t i = 0; i < batchCount; i++) {
+
+    MeasurementRecord &record = records[i];
+    const SensorNodeReading &reading = batch[i];
+
+    record = {};
+
+    record.sequence = reading.sequence;
+    record.timestampMs = reading.timestampMs;
+    record.timestampValid = reading.timestampValid;
+
+    bool readingsAdded =
+      addReading16(record, readingTypeTmp119Temperature, (uint8_t)reading.tmp119Error, (uint16_t)reading.tmp119Raw) &&
+      addReading16(record, readingTypeSht45Humidity, (uint8_t)reading.sht45Error, reading.sht45HumidityRaw) &&
+      addReading16(record, readingTypeSht45Temperature, (uint8_t)reading.sht45Error, reading.sht45TemperatureRaw);
+
+    if (!readingsAdded) {
+      return false;
+    }
+  }
+
+  uint64_t sendTimestampMs = 0;
+  bool sendTimestampValid = readSensorClockMs(sendTimestampMs);
+
+  return writeMeasurementPacket(
+    writer,
+    nodeId,
+    sessionId,
+    nextMessageId,
+    sendTimestampMs,
+    sendTimestampValid,
+    sessionId,  // Acquisition session: same as sender until records outlive a reboot
+    records,
+    batchCount);
+}
+
+// ============================================================
+// ESP-NOW
+// ============================================================
+
+// Send callback: pass the delivery status to sendPacket()
+void onDataSent(
+  [[maybe_unused]] const esp_now_send_info_t *info,
+  esp_now_send_status_t status) {
+
+  if (deliveryStatusQueue != nullptr) {
+    xQueueSend(deliveryStatusQueue, &status, 0);
+  }
+}
+
+// Start Wi-Fi and ESP-NOW, and register the hub as a peer
+bool initialiseRadio() {
+
+  // Create the delivery status queue if it doesn't exist already
+  if (deliveryStatusQueue == nullptr) {
+    deliveryStatusQueue = xQueueCreate(1, sizeof(esp_now_send_status_t));
+  }
+
+  if (deliveryStatusQueue == nullptr) {
+    Serial.println("Send result queue creation failed.");
+    return false;
+  }
+
+  // Enable the Wi-Fi radio in station mode
+  if (!WiFi.mode(WIFI_STA)) {
+    Serial.println("Wi-Fi station mode failed.");
+    return false;
+  }
+
+  if (!WiFi.STA.begin()) {
+    Serial.println("Wi-Fi station initialisation failed.");
+    return false;
+  }
+
+  // Set Wi-Fi power to 15 dBm to mitigate RF oscillation at higher strengths
+  if (!WiFi.setTxPower(WIFI_POWER_15dBm)) {
+    Serial.println("Wi-Fi station power selection failed.");
+    return false;
+  }
+
+  if (WiFi.setChannel(espNowChannel) != ESP_OK) {
+    Serial.println("ESP-NOW channel selection failed.");
+    return false;
+  }
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW initialisation failed.");
+    return false;
+  }
+
+  espNowActive = true;
+
+  if (esp_now_register_send_cb(onDataSent) != ESP_OK) {
+    Serial.println("Send callback registration failed.");
+    return false;
+  }
+
+  // Register the hub as a peer
+  esp_now_peer_info_t peer{};
+
+  peer.channel = espNowChannel;
+  peer.ifidx = WIFI_IF_STA;
+  peer.encrypt = false;
+  memcpy(peer.peer_addr, hubMac, sizeof(hubMac));
+
+  if (esp_now_add_peer(&peer) != ESP_OK) {
+    Serial.println("Hub peer submission failed.");
+    return false;
+  }
+
+  Serial.println("Hub peer registered successfully.");
+
+  Serial.print("Hub MAC: ");
+  for (uint8_t i = 0; i < sizeof(peer.peer_addr); i++) {
+    if (peer.peer_addr[i] < 16) {
+      Serial.print("0");
+    }
+    Serial.print(peer.peer_addr[i], HEX);
+    if (i < (sizeof(peer.peer_addr) - 1)) {
+      Serial.print(":");
+    } else {
+      Serial.println();
+    }
+  }
+
+  Serial.print("Sender MAC (this node): ");
+  Serial.println(WiFi.STA.macAddress());
+
+  Serial.print("Channel: ");
+  Serial.println(WiFi.channel());
+
+  Serial.println("ESP-NOW initialised successfully.");
+
+  return true;
+}
+
+// Stop ESP-NOW and turn off Wi-Fi
+bool shutdownRadio() {
+
+  bool success = true;
+
+  if (espNowActive) {
+    if (esp_now_deinit() != ESP_OK) {
+      Serial.println("ESP-NOW deinitialisation failed.");
+      success = false;
+    } else {
+      espNowActive = false;
+    }
+  }
+
+  if (!WiFi.mode(WIFI_OFF)) {
+    Serial.println("Wi-Fi shutdown failed.");
+    success = false;
+  }
+
+  return success;
+}
+
+// Send a packet to the hub and wait for its delivery status
+bool sendPacket(const uint8_t *data, size_t length) {
+
+  if (!espNowActive || deliveryStatusQueue == nullptr) {
+    Serial.println("Radio unavailable.");
+    return false;
+  }
+
+  if (data == nullptr || length == 0) {
+    Serial.println("Invalid packet.");
+    return false;
+  }
+
+  xQueueReset(deliveryStatusQueue);
+
+  if (esp_now_send(hubMac, data, length) != ESP_OK) {
+    Serial.println("Packet submission failed.");
+    return false;
+  }
+
+  esp_now_send_status_t status;
+
+  // Wait for the send callback, with timeout
+  if (xQueueReceive(deliveryStatusQueue, &status, pdMS_TO_TICKS(1500)) != pdTRUE) {
+    Serial.println("Delivery status timed out.");
+    return false;
+  }
+
+  if (status != ESP_NOW_SEND_SUCCESS) {
+    Serial.println("Packet transmission failed.");
+    return false;
+  }
+
+  Serial.println("Packet transmitted successfully.");
+
+  return true;
+}
+
+// ============================================================
+// SETUP
+// ============================================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  uint32_t wakeMs = millis();
+
+  if (waitForSerial) {
+    while (!Serial && ((millis() - wakeMs) < waitForSerialTimeoutMs)) {
+      delay(10);
+    }
+  }
+
+  Wire.begin();
+  Wire.setTimeOut(50);
+
+  // ----------------------------------------------------------
+  // TMP119 IDENTIFICATION
+  // ----------------------------------------------------------
+
+  uint16_t deviceId = 0;
+
+  tmp119Ready = readTmp119Register16(tmp119DeviceIdReg, deviceId) && deviceId == tmp119ExpectedId;
+
+  const char *tmp119Status = "UNAVAILABLE (identification failed)";
+
+  // ----------------------------------------------------------
+  // WAKE-UP AND RETAINED STATE
+  // ----------------------------------------------------------
+
+  uint32_t wakeupCauses = esp_sleep_get_wakeup_causes();
+
+  bool timerWakeup = (wakeupCauses & BIT(ESP_SLEEP_WAKEUP_TIMER)) != 0;
+
+  // On a fresh startup or reset, clear the batch, diagnostics, measurement deadline, session ID, message ID, sequence count
+  if (!timerWakeup || sessionId == 0) {
+    batchCount = 0;
+    diagnostics = NodeDiagnostics{};
+    nextMeasurementMs = 0;
+    sessionId = generateSessionId();
+    nextMessageId = 1;
+    nextSequence = 1;
+  }
+
+  // Protect against an invalid retained batch count
+  if (batchCount > batchSize) {
+    batchCount = 0;
+  }
+
+  // ----------------------------------------------------------
+  // SHT45 IDENTIFICATION
+  // ----------------------------------------------------------
+
+  uint16_t sht45SerialHigh = 0;
+  uint16_t sht45SerialLow = 0;
+  SensorError sht45InitError = SensorError::None;
+
+  sht45Ready = readSht45Words(sht45SerialCommand, &sht45SerialHigh, sht45SerialLow, sht45InitError);
+
+  // ----------------------------------------------------------
+  // TMP119 CONFIGURATION
+  // ----------------------------------------------------------
+
+  if (tmp119Ready) {
+
+    uint16_t configuration = 0;
+
+    // Set shutdown mode with 8x averaging, then read it back to confirm
+    bool writeOK = writeTmp119Register16(tmp119ConfigReg, tmp119Shutdown8xConfig);
+    bool readOK = writeOK && readTmp119Register16(tmp119ConfigReg, configuration);
+    bool configOK = readOK && ((configuration & tmp119ModeAvgMask) == tmp119Shutdown8xExpected);
+
+    tmp119Ready = configOK;
+
+    tmp119Status = tmp119Ready ? "READY" : "UNAVAILABLE (configuration failed)";
+  }
+
+  if (!tmp119Ready) {
+    diagnostics.tmp119InitFailures++;
+  }
+
+  if (!sht45Ready) {
+    diagnostics.sht45InitFailures++;
+  }
+
+  // ----------------------------------------------------------
+  // STARTUP REPORT
+  // ----------------------------------------------------------
+
+  Serial.println();
+  Serial.println("========== SENSOR NODE ==========");
+
+  Serial.print("Node ID     : ");
+  Serial.println(nodeId, HEX);
+
+  Serial.print("Session ID  : ");
+  Serial.println(sessionId, HEX);
+
+  Serial.print("Wake reason : ");
+  Serial.println(timerWakeup ? "Deep sleep timer" : "Fresh startup / reset");
+
+  Serial.print("Batch       : ");
+  Serial.print(batchCount);
+  Serial.print("/");
+  Serial.print(batchSize);
+  Serial.println(" stored");
+
+  Serial.println();
+  Serial.println("--- Sensor status ---");
+
+  Serial.print("TMP119      : ");
+  Serial.println(tmp119Status);
+
+  Serial.print("SHT45       : ");
+
+  if (sht45Ready) {
+    Serial.println("READY");
+  } else {
+    Serial.print("UNAVAILABLE (");
+    Serial.print(sensorErrorText(sht45InitError));
+    Serial.println(")");
+  }
+}
+
+// ============================================================
+// MAIN LOOP
+// ============================================================
+
+void loop() {
+
+  // ----------------------------------------------------------
+  // MEASUREMENT SCHEDULING
+  // ----------------------------------------------------------
+
+  if (!waitForMeasurementDeadline()) {
+    Serial.println("WARNING: Measurement scheduling failed.");
+    nextMeasurementMs = 0;
+  }
+
+  uint32_t cycleStartMs = millis();
+
+  SensorNodeReading reading{};
+
+  reading.timestampValid = readSensorClockMs(reading.timestampMs);
+
+  reading.sequence = nextSequence;
+  nextSequence++;
+
+  // Re-establish the schedule following a scheduling failure
+  if (nextMeasurementMs == 0 && reading.timestampValid) {
+    nextMeasurementMs = reading.timestampMs;
+  }
+
+  // ----------------------------------------------------------
+  // TAKE MEASUREMENTS
+  // ----------------------------------------------------------
+
+  // Temperature
+  if (tmp119Ready) {
+    reading.tmp119Valid = measureTemperature(reading.tmp119Raw, reading.tmp119Error);
+  } else {
+    reading.tmp119Valid = false;
+    reading.tmp119Error = SensorError::NotInitialised;
+  }
+
+  // SHT45 temperature and relative humidity
+  if (sht45Ready) {
+    reading.sht45Valid = measureSht45(reading.sht45TemperatureRaw, reading.sht45HumidityRaw, reading.sht45Error);
+  } else {
+    reading.sht45Valid = false;
+    reading.sht45Error = SensorError::NotInitialised;
+  }
+
+  // Diagnostics
+  diagnostics.totalCycles++;
+
+  if (reading.tmp119Valid) {
+    diagnostics.temperatureSuccesses++;
+  } else {
+    diagnostics.temperatureFailures++;
+  }
+
+  if (reading.sht45Valid) {
+    diagnostics.humiditySuccesses++;
+  } else {
+    diagnostics.humidityFailures++;
+  }
+
+  // ----------------------------------------------------------
+  // STORE MEASUREMENT
+  // ----------------------------------------------------------
+
+  if (batchCount < batchSize) {
+    batch[batchCount] = reading;
+    batchCount++;
+  }
+
+  // ----------------------------------------------------------
+  // CURRENT MEASUREMENT REPORT
+  // ----------------------------------------------------------
+
+  Serial.println();
+  Serial.print("--- Measurement ");
+  Serial.print(batchCount);
+  Serial.print("/");
+  Serial.print(batchSize);
+  Serial.println(" ---");
+
+  Serial.print("Sequence    : ");
+  Serial.println(reading.sequence);
+
+  Serial.print("TMP119 raw  : ");
+
+  if (reading.tmp119Valid) {
+    Serial.println(reading.tmp119Raw);
+  } else {
+    Serial.println("N/A");
+
+    if (tmp119Ready && tmp119MeasurementError != nullptr) {
+      Serial.print("  Error     : ");
+      Serial.println(tmp119MeasurementError);
+    }
+  }
+
+  Serial.print("SHT45 RH raw: ");
+
+  if (reading.sht45Valid) {
+    Serial.println(reading.sht45HumidityRaw);
+  } else {
+    Serial.println("N/A");
+  }
+
+  Serial.print("SHT45 T raw : ");
+
+  if (reading.sht45Valid) {
+    Serial.println(reading.sht45TemperatureRaw);
+  } else {
+    Serial.println("N/A");
+  }
+
+  Serial.print("Timestamp   : ");
+
+  if (reading.timestampValid) {
+    Serial.print(reading.timestampMs);
+    Serial.println(" ms");
+  } else {
+    Serial.println("N/A");
+  }
+
+  // ----------------------------------------------------------
+  // MEASUREMENT TIMING REPORT
+  // ----------------------------------------------------------
+
+  uint32_t measurementElapsedMs = millis() - cycleStartMs;
+
+  Serial.println();
+  Serial.print("Processing  : ");
+  Serial.print(measurementElapsedMs);
+  Serial.println(" ms");
+
+  Serial.println("---------------------------------");
+
+  // ----------------------------------------------------------
+  // COMPLETED BATCH
+  // ----------------------------------------------------------
+
+  if (batchCount == batchSize) {
+
+    uint8_t invalidTemperatures = 0;
+    uint8_t invalidHumidities = 0;
+
+    Serial.println();
+    Serial.println("========== BATCH READY ==========");
+
+    for (uint8_t i = 0; i < batchCount; i++) {
+
+      Serial.print("Reading ");
+      Serial.print(i + 1);
+
+      Serial.print(" | Seq: ");
+      Serial.print(batch[i].sequence);
+
+      Serial.print(" | TMP119 raw: ");
+
+      if (batch[i].tmp119Valid) {
+        Serial.print(batch[i].tmp119Raw);
+      } else {
+        Serial.print("N/A (");
+        Serial.print(sensorErrorText(batch[i].tmp119Error));
+        Serial.print(")");
+        invalidTemperatures++;
+      }
+
+      Serial.print(" | SHT45 RH raw: ");
+
+      if (batch[i].sht45Valid) {
+        Serial.print(batch[i].sht45HumidityRaw);
+      } else {
+        Serial.print("N/A (");
+        Serial.print(sensorErrorText(batch[i].sht45Error));
+        Serial.print(")");
+        invalidHumidities++;
+      }
+
+      Serial.print(" | SHT45 T raw: ");
+
+      if (batch[i].sht45Valid) {
+        Serial.print(batch[i].sht45TemperatureRaw);
+      } else {
+        Serial.print("N/A");
+      }
+
+      Serial.print(" | Timestamp: ");
+
+      if (batch[i].timestampValid) {
+        Serial.print(batch[i].timestampMs);
+        Serial.println(" ms");
+      } else {
+        Serial.println("N/A");
+      }
+    }
+
+    Serial.println();
+    Serial.print("Invalid readings: Temp ");
+    Serial.print(invalidTemperatures);
+    Serial.print(" | Humidity ");
+    Serial.println(invalidHumidities);
+
+    Serial.println();
+    Serial.println("--- Node diagnostics ---");
+
+    Serial.print("Total cycles        : ");
+    Serial.println(diagnostics.totalCycles);
+
+    Serial.print("TMP119 successes    : ");
+    Serial.println(diagnostics.temperatureSuccesses);
+
+    Serial.print("TMP119 failures     : ");
+    Serial.println(diagnostics.temperatureFailures);
+
+    Serial.print("SHT45 successes     : ");
+    Serial.println(diagnostics.humiditySuccesses);
+
+    Serial.print("SHT45 failures      : ");
+    Serial.println(diagnostics.humidityFailures);
+
+    Serial.print("TMP119 init failures: ");
+    Serial.println(diagnostics.tmp119InitFailures);
+
+    Serial.print("SHT45 init failures : ");
+    Serial.println(diagnostics.sht45InitFailures);
+
+    Serial.print("Missed deadlines    : ");
+    Serial.println(diagnostics.missedDeadlines);
+
+    Serial.println("=================================");
+
+    // Transmit batch as a Petrel measurement packet
+    uint8_t packet[maxPacketSize];
+
+    ByteWriter writer = { packet, sizeof(packet), 0, false };
+
+    if (initialiseRadio()) {
+      if (buildMeasurementPacket(writer)) {
+
+        Serial.print("Packet size : ");
+        Serial.print(writer.position);
+        Serial.println(" bytes");
+
+        printHex(packet, writer.position);
+
+        sendPacket(packet, writer.position);
+
+        nextMessageId++;
+      } else {
+        Serial.println("WARNING: Measurement packet build failed.");
+      }
+    }
+
+    if (shutdownRadio()) {
+      Serial.println("Radio shutdown successful.");
+    }
+
+    // Reset batch after processing
+    batchCount = 0;
+  }
+
+  // ----------------------------------------------------------
+  // SLEEP SCHEDULING
+  // ----------------------------------------------------------
+
+  Serial.flush();
+
+  uint32_t sleepMs = measurementIntervalMs;
+
+  bool scheduleValid = advanceMeasurementDeadline();
+
+  if (scheduleValid && enableDeepSleep) {
+    scheduleValid = calculateSleepDurationMs(sleepMs);
+  }
+
+  // Fall back to interval-based timing if scheduling fails
+  if (!scheduleValid) {
+    Serial.println("WARNING: Sleep scheduling failed.");
+    nextMeasurementMs = 0;
+    sleepMs = measurementIntervalMs;
+  }
+
+  // ----------------------------------------------------------
+  // SLEEP / DEVELOPMENT MODE
+  // ----------------------------------------------------------
+
+  if (enableDeepSleep) {
+
+    if (sleepMs > 0) {
+
+      if (esp_sleep_enable_timer_wakeup(sleepMs * 1000ULL) != ESP_OK) {
+        Serial.println("Sleep timer configuration failed.");
+        delay(sleepMs);
+        return;
+      }
+
+      esp_deep_sleep_start();
+    }
+
+  } else {
+
+    if (!scheduleValid) {
+      delay(measurementIntervalMs);
+    }
+  }
+}
