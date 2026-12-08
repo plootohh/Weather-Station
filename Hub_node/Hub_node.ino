@@ -6,6 +6,7 @@
 #include <Wire.h>
 #include <Petrel.h>
 #include <PetrelReadings.h>
+#include <bootloader_random.h>
 
 // ============================================================
 // CONFIGURATION
@@ -18,7 +19,7 @@
 constexpr bool waitForSerial = true;  // Wait for a serial connection on startup
 constexpr uint32_t waitForSerialTimeoutMs = 5000;
 constexpr bool printTimekeeping = false;  // Print RTC and GNSS status every loop
-constexpr bool printPacketHex = true;    // Print the Hexadecimal contents of each received packet
+constexpr bool printPacketHex = false;    // Print the raw bytes of each received packet in hex
 
 // ---------------------
 // Identity
@@ -151,9 +152,41 @@ struct NavPvtData {
   uint8_t numSV;
 };
 
+// 1 peer table entry; the peer's node ID and MAC address
+struct Peer {
+  uint16_t nodeId;
+  uint8_t mac[6];
+};
+
+// ============================================================
+// PEER TABLE
+// ============================================================
+
+// Defined nodes that the hub accepts packets from and sends ACKs/NACKs to
+constexpr Peer peers[] = {
+  { 2, { 0x68, 0xEE, 0x8F, 0xD8, 0xFA, 0x34 } },  // Sensor node #1: nodeId 2, MAC 68:EE:8F:D8:FA:34
+};
+
+constexpr uint8_t peerCount = sizeof(peers) / sizeof(peers[0]);
+
+// Find a node's entry in the peer table, or return nullptr if it isn't listed
+const Peer *findPeer(uint16_t peerNodeId) {
+
+  for (uint8_t i = 0; i < peerCount; i++) {
+    if (peers[i].nodeId == peerNodeId) {
+      return &peers[i];
+    }
+  }
+  return nullptr;
+}
+
 // ============================================================
 // GLOBAL STATE
 // ============================================================
+
+// Petrel identity, new on every boot
+uint64_t sessionId = 0;
+uint32_t nextMessageId = 1;
 
 bool bmp581Ready = false;
 
@@ -161,6 +194,9 @@ bool rtcSynced = false;
 uint32_t lastRtcSyncMs = 0;
 volatile uint32_t ppsCount = 0;
 volatile uint32_t lastPpsUs = 0;
+
+// Whether the last GNSS poll succeeded, so a failure is reported once rather than every loop
+bool gnssResponding = true;
 
 QueueHandle_t packetQueue = nullptr;
 
@@ -173,24 +209,30 @@ bool scanI2CBus() {
 
   uint8_t i2cDevicesCount = 0;
 
+  Serial.print("Found       : ");
+
   for (uint8_t i = 0x8; i <= 0x77; i++) {
 
     Wire.beginTransmission(i);
     uint8_t response = Wire.endTransmission();
 
     if (response == 0) {
-      Serial.print("Device found at 0x");
+      Serial.print("0x");
       if (i < 16) {
         Serial.print("0");
       }
-      Serial.println(i, HEX);
+      Serial.print(i, HEX);
+      Serial.print(" ");
 
       i2cDevicesCount++;
     }
   }
 
-  Serial.print("Devices found: ");
-  Serial.println(i2cDevicesCount);
+  if (i2cDevicesCount == 0) {
+    Serial.print("None");
+  }
+
+  Serial.println();
 
   return i2cDevicesCount > 0;
 }
@@ -341,11 +383,6 @@ bool measurePressure(uint32_t &pressureRaw, SensorError &error) {
     }
 
     if ((intStatus & bmp581DataReadyMask) != 0) {
-
-      uint32_t endMs = millis();
-      Serial.print("Measurement elapsed time: ");
-      Serial.print(endMs - startMs);
-      Serial.println(" ms");
 
       // Read the 3 raw pressure bytes (XLSB, LSB, MSB)
       uint8_t pressureBytes[3];
@@ -644,6 +681,26 @@ bool disableNmea() {
 }
 
 // ============================================================
+// SESSION
+// ============================================================
+
+// Generate a random session ID
+uint64_t generateSessionId() {
+
+  bootloader_random_enable();
+
+  uint64_t id = 0;
+  do {
+
+    id = ((uint64_t)esp_random() << 32) | esp_random();
+  } while (id == 0);
+
+  bootloader_random_disable();
+
+  return id;
+}
+
+// ============================================================
 // PETREL
 // ============================================================
 
@@ -692,6 +749,20 @@ bool getUsableReading(const MeasurementRecord &record, uint8_t type, uint16_t &v
   return true;
 }
 
+// Name of a Petrel message type, for printing
+const char *messageTypeText(uint8_t type) {
+  switch (type) {
+    case messageTypeMeasurement:
+      return "Measurement";
+    case messageTypeAck:
+      return "ACK";
+    case messageTypeNack:
+      return "NACK";
+    default:
+      return "Unknown";
+  }
+}
+
 // Decode a measurement payload and print its contents, call after checkHeader
 void handleMeasurement(ByteReader &reader) {
 
@@ -701,62 +772,142 @@ void handleMeasurement(ByteReader &reader) {
   DecodeResult payloadResult = decodeMeasurement(reader, batch, records, maxRecordsPerPacket);
 
   if (payloadResult != DecodeOk) {
-    Serial.print("WARNING: Payload rejected, result ");
+    Serial.print("WARNING: Payload rejected (result ");
     Serial.print(payloadResult);
-    Serial.println();
-  } else {
+    Serial.println(")");
+    return;
+  }
 
-    Serial.print("Send time   : ");
-    if (batch.sendTimestampValid) {
-      Serial.print(batch.sendTimestampMs);
+  Serial.print("Send time   : ");
+  if (batch.sendTimestampValid) {
+    Serial.print(batch.sendTimestampMs);
+    Serial.println(" ms");
+  } else {
+    Serial.println("N/A");
+  }
+
+  Serial.print("Acq session : ");
+  Serial.println(batch.acquisitionSessionId, HEX);
+
+  Serial.print("Records     : ");
+  Serial.println(batch.recordCount);
+
+  for (uint8_t i = 0; i < batch.recordCount; i++) {
+    const MeasurementRecord &record = records[i];
+
+    Serial.println();
+    Serial.print("Record ");
+    Serial.println(i + 1);
+
+    Serial.print("  Sequence  : ");
+    Serial.println(record.sequence);
+
+    Serial.print("  Timestamp : ");
+    if (record.timestampValid) {
+      Serial.print(record.timestampMs);
       Serial.println(" ms");
     } else {
       Serial.println("N/A");
     }
 
-    Serial.print("Acq session : ");
-    Serial.println(batch.acquisitionSessionId, HEX);
+    uint16_t raw = 0;
 
-    Serial.print("Records     : ");
-    Serial.println(batch.recordCount);
+    Serial.print("  TMP119 T  : ");
+    if (getUsableReading(record, readingTypeTmp119Temperature, raw)) {
+      Serial.print(convertTmp119Temperature(raw), 2);
+      Serial.println(" °C");
+    }
 
-    for (uint8_t i = 0; i < batch.recordCount; i++) {
-      const MeasurementRecord &record = records[i];
+    Serial.print("  SHT45 RH  : ");
+    if (getUsableReading(record, readingTypeSht45Humidity, raw)) {
+      Serial.print(convertSht45Humidity(raw), 2);
+      Serial.println(" %RH");
+    }
 
-      Serial.print("Record: ");
-      Serial.print(i + 1);
-      Serial.print(" | Sequence: ");
-      Serial.print(record.sequence);
-      Serial.print(" | Timestamp: ");
+    Serial.print("  SHT45 T   : ");
+    if (getUsableReading(record, readingTypeSht45Temperature, raw)) {
+      Serial.print(convertSht45Temperature(raw), 2);
+      Serial.println(" °C");
+    }
+  }
+}
 
-      if (record.timestampValid) {
-        Serial.print(record.timestampMs);
-        Serial.println(" ms");
-      } else {
-        Serial.println("N/A");
-      }
+// Print a received packet, check its header and pass it on by message type
+void handlePacket(const ReceivedPacket &packet) {
 
-      uint16_t raw = 0;
+  Serial.println();
+  Serial.println("--- Packet received ---");
 
-      Serial.print("  TMP119 T  : ");
-      if (getUsableReading(record, readingTypeTmp119Temperature, raw)) {
-        Serial.print(convertTmp119Temperature(raw), 2);
-        Serial.println(" °C");
-      }
+  Serial.print("Sender MAC  : ");
+  printMac(packet.senderMac);
 
-      Serial.print("  SHT45  RH : ");
-      if (getUsableReading(record, readingTypeSht45Humidity, raw)) {
-        Serial.print(convertSht45Humidity(raw), 2);
-        Serial.println(" %RH");
-      }
+  Serial.print("Length      : ");
+  Serial.print(packet.length);
+  Serial.println(" bytes");
 
-      Serial.print("  SHT45 T   : ");
-      if (getUsableReading(record, readingTypeSht45Temperature, raw)) {
-        Serial.print(convertSht45Temperature(raw), 2);
-        Serial.println(" °C");
+  Serial.print("RSSI        : ");
+  Serial.print(packet.rssi);
+  Serial.println(" dBm");
+
+  if (printPacketHex) {
+    Serial.print("Hex         : ");
+    printHex(packet.payload, packet.length);
+  }
+
+  ByteReader reader = { packet.payload, packet.length, 0, false };
+
+  PacketHeader header{};
+
+  DecodeResult headerResult = checkHeader(reader, header);
+
+  if (headerResult != DecodeOk) {
+    Serial.print("WARNING: Header rejected (result ");
+    Serial.print(headerResult);
+    Serial.println(")");
+  } else {
+
+    Serial.print("Node ID     : ");
+    Serial.println(header.nodeId);
+
+    Serial.print("Session ID  : ");
+    Serial.println(header.senderSessionId, HEX);
+
+    Serial.print("Message ID  : ");
+    Serial.println(header.messageId);
+
+    Serial.print("Message type: ");
+    Serial.print(header.messageType);
+    Serial.print(" (");
+    Serial.print(messageTypeText(header.messageType));
+    Serial.println(")");
+
+    Serial.print("Payload     : ");
+    Serial.print(header.payloadLength);
+    Serial.println(" bytes");
+
+    const Peer *peer = findPeer(header.nodeId);
+
+    if (peer == nullptr) {
+      Serial.print("WARNING: Node ");
+      Serial.print(header.nodeId);
+      Serial.println(" not in peer table, packet ignored");
+    } else if (memcmp(peer->mac, packet.senderMac, 6) != 0) {
+      Serial.print("WARNING: Sender MAC doesn't match node ");
+      Serial.print(peer->nodeId);
+      Serial.println("'s entry, packet ignored");
+    } else {
+      switch (header.messageType) {
+        case messageTypeMeasurement:
+          handleMeasurement(reader);
+          break;
+        default:
+          Serial.println("WARNING: Message type not supported");
+          break;
       }
     }
   }
+
+  Serial.println("---------------------------------");
 }
 
 // ============================================================
@@ -785,6 +936,47 @@ void onDataReceived(
   }
 
   xQueueSend(packetQueue, &packet, 0);
+}
+
+// Start Wi-Fi and ESP-NOW and begin queueing received packets, returning a status for the startup report
+const char *startEspNow() {
+
+  if (!WiFi.mode(WIFI_STA) || !WiFi.STA.begin()) {
+    return "FAILED (Wi-Fi start)";
+  }
+
+  if (WiFi.setChannel(espNowChannel) != ESP_OK) {
+    return "FAILED (channel selection)";
+  }
+
+  if (esp_now_init() != ESP_OK) {
+    return "FAILED (ESP-NOW initialisation)";
+  }
+
+  for (uint8_t i = 0; i < peerCount; i++) {
+    esp_now_peer_info_t peerInfo{};
+
+    peerInfo.channel = espNowChannel;
+    peerInfo.ifidx = WIFI_IF_STA;
+    peerInfo.encrypt = false;
+    memcpy(peerInfo.peer_addr, peers[i].mac, sizeof(peers[i].mac));
+
+    if (esp_now_add_peer(&peerInfo) != ESP_OK) {
+      return "FAILED (peer registration)";
+    }
+  }
+
+  packetQueue = xQueueCreate(5, sizeof(ReceivedPacket));
+
+  if (packetQueue == nullptr) {
+    return "FAILED (packet queue creation)";
+  }
+
+  if (esp_now_register_recv_cb(onDataReceived) != ESP_OK) {
+    return "FAILED (receive callback registration)";
+  }
+
+  return "Listening";
 }
 
 // ============================================================
@@ -863,6 +1055,21 @@ void printUtcDateTime(const UtcDateTime &datetime) {
   Serial.println(" UTC");
 }
 
+// Print a MAC address as six colon-separated hex bytes
+void printMac(const uint8_t *mac) {
+
+  for (uint8_t i = 0; i < 6; i++) {
+    if (mac[i] < 0x10) {
+      Serial.print("0");
+    }
+    Serial.print(mac[i], HEX);
+    if (i < 5) {
+      Serial.print(":");
+    }
+  }
+  Serial.println();
+}
+
 // Return true if given year is a leap year
 bool isLeapYear(uint16_t year) {
 
@@ -917,67 +1124,79 @@ void setup() {
     }
   }
 
+  // Generated before Wi-Fi starts, while the bootloader entropy source is free to use
+  sessionId = generateSessionId();
+
+  Serial.println();
+  Serial.println("=========== HUB NODE ============");
+
+  Serial.print("Node ID     : ");
+  Serial.println(nodeId);
+
+  Serial.print("Session ID  : ");
+  Serial.println(sessionId, HEX);
+
   Wire.begin();
 
-  if (!scanI2CBus()) {
-    Serial.println("I2C scan failed.");
-  }
-
   // ----------------------------------------------------------
-  // GNSS CONFIGURATION
+  // I2C DEVICES
   // ----------------------------------------------------------
 
-  // Disable NMEA output on I2C port, on every startup/reset
-  if (!disableNmea()) {
-    Serial.println("Failed to send UBX message (disable NMEA) to GNSS device.");
-  }
+  Serial.println();
+  Serial.println("--- I2C devices ---");
+
+  scanI2CBus();
 
   // ----------------------------------------------------------
-  // PPS
+  // TIMEKEEPING
   // ----------------------------------------------------------
 
-  pinMode(gnssPpsPin, INPUT_PULLDOWN);
-
-  attachInterrupt(digitalPinToInterrupt(gnssPpsPin), ppsInterrupt, RISING);
-
-  // ----------------------------------------------------------
-  // RTC TIME
-  // ----------------------------------------------------------
+  Serial.println();
+  Serial.println("--- Timekeeping ---");
 
   // Read current date/time held by RTC
   UtcDateTime rtcDateTime{};
+  bool rtcTimeOK = readRtcTime(rtcDateTime);
 
-  if (!readRtcTime(rtcDateTime)) {
-    Serial.println("Failed to read RTC date/time.");
-  } else {
+  Serial.print("RTC time    : ");
+
+  if (rtcTimeOK) {
     Serial.print(weekdayNamesShort[rtcDateTime.weekday]);
     Serial.print(" ");
-
     printUtcDateTime(rtcDateTime);
+  } else {
+    Serial.println("UNAVAILABLE (read failed)");
   }
 
   // Check V1F and V2F voltage flags
   uint8_t rtcFlags = 0;
 
   if (!readI2CRegisters(rv8803Address, rv8803FlagReg, &rtcFlags, 1)) {
-    Serial.println("Failed to read RTC flags register.");
+    Serial.println("RTC flags   : UNAVAILABLE (read failed)");
   } else {
-    if ((rtcFlags & rv8803V1fMask) != 0) {
-      Serial.println("V1F: SET (Temperature compensation stopped)");
-    } else {
-      Serial.println("V1F: NOT SET");
-    }
+    Serial.print("RTC V1F     : ");
+    Serial.println((rtcFlags & rv8803V1fMask) != 0 ? "SET (temperature compensation stopped)" : "Not set");
 
-    if ((rtcFlags & rv8803V2fMask) != 0) {
-      Serial.println("V2F: SET (Time data not valid)");
-    } else {
-      Serial.println("V2F: NOT SET");
-    }
+    Serial.print("RTC V2F     : ");
+    Serial.println((rtcFlags & rv8803V2fMask) != 0 ? "SET (time data not valid)" : "Not set");
   }
 
+  // Disable NMEA output on the GNSS I2C port, on every startup/reset
+  Serial.print("GNSS        : ");
+  Serial.println(disableNmea() ? "READY" : "UNAVAILABLE (configuration failed)");
+
+  pinMode(gnssPpsPin, INPUT_PULLDOWN);
+  attachInterrupt(digitalPinToInterrupt(gnssPpsPin), ppsInterrupt, RISING);
+
+  Serial.print("PPS         : GPIO ");
+  Serial.println(gnssPpsPin);
+
   // ----------------------------------------------------------
-  // BMP581 IDENTIFICATION
+  // BMP581
   // ----------------------------------------------------------
+
+  Serial.println();
+  Serial.println("--- Pressure ---");
 
   uint8_t chipId = 0;
 
@@ -985,94 +1204,72 @@ void setup() {
 
   const char *bmp581Status = "UNAVAILABLE (identification failed)";
 
-  // ----------------------------------------------------------
-  // BMP581 CONFIGURATION
-  // ----------------------------------------------------------
-
   if (bmp581Ready) {
 
     bool configOdrOK = writeVerifiedBmp581Register(bmp581OdrConfigReg, bmp581OdrConfigStandby);
     delay(3);  // 2.5 ms for chip to enter standby mode
-    if (!configOdrOK) {
-      Serial.println("BMP581 ODR configuration failed.");
-    }
 
     bool configOsrOK = writeVerifiedBmp581Register(bmp581OsrConfigReg, bmp581OsrConfig);
-    if (!configOsrOK) {
-      Serial.println("BMP581 OSR configuration failed.");
-    }
-
     bool configIntSrcOK = writeVerifiedBmp581Register(bmp581IntSrcConfigReg, bmp581IntSrcConfig);
-    if (!configIntSrcOK) {
-      Serial.println("BMP581 Interrupt Source configuration failed.");
-    }
 
     bmp581Ready = configOdrOK && configOsrOK && configIntSrcOK;
 
-    bmp581Status = bmp581Ready ? "READY" : "UNAVAILABLE (configuration failed)";
+    if (!configOdrOK) {
+      bmp581Status = "UNAVAILABLE (ODR configuration failed)";
+    } else if (!configOsrOK) {
+      bmp581Status = "UNAVAILABLE (OSR configuration failed)";
+    } else if (!configIntSrcOK) {
+      bmp581Status = "UNAVAILABLE (interrupt configuration failed)";
+    } else {
+      bmp581Status = "READY";
+    }
   }
 
-  Serial.print("BMP581: ");
+  Serial.print("BMP581      : ");
   Serial.println(bmp581Status);
 
-  // ----------------------------------------------------------
-  // BMP581 TEST MEASUREMENT
-  // ----------------------------------------------------------
-
+  // Test measurement
   if (bmp581Ready) {
 
     uint32_t pressureRaw = 0;
     SensorError pressureError = SensorError::None;
 
-    if (!measurePressure(pressureRaw, pressureError)) {
-      Serial.print("BMP581 measurement failed: ");
-      Serial.println(sensorErrorText(pressureError));
-    } else {
-      Serial.print("BMP581 raw pressure: ");
-      Serial.println(pressureRaw);
+    bool pressureOK = measurePressure(pressureRaw, pressureError);
 
-      Serial.print("BMP581 converted pressure: ");
-      Serial.print(pressureRaw / 64.0 / 100.0);
+    Serial.print("Pressure    : ");
+
+    if (pressureOK) {
+      Serial.print(pressureRaw / 6400.0f, 2);  // 1/64 Pa per LSB, then Pa to hPa
       Serial.println(" hPa");
+    } else {
+      Serial.print("N/A (");
+      Serial.print(sensorErrorText(pressureError));
+      Serial.println(")");
     }
   }
 
   // ----------------------------------------------------------
-  // ESP-NOW SETUP & INITIALISATION
+  // ESP-NOW
   // ----------------------------------------------------------
 
-  // Enable the Wi-Fi radio in station mode
-  WiFi.mode(WIFI_STA);
-  WiFi.STA.begin();
+  Serial.println();
+  Serial.println("--- ESP-NOW ---");
 
-  WiFi.setChannel(espNowChannel);
+  const char *espNowStatus = startEspNow();
 
-  if (esp_now_init() != ESP_OK) {
-    Serial.println("ESP-NOW initialisation failed.");
-    return;
-  }
-
-  Serial.println("ESP-NOW initialised successfully.");
-
-  Serial.print("Hub MAC (this node): ");
+  Serial.print("MAC address : ");
   Serial.println(WiFi.STA.macAddress());
 
-  Serial.print("Channel: ");
+  Serial.print("Channel     : ");
   Serial.println(WiFi.channel());
 
-  packetQueue = xQueueCreate(5, sizeof(ReceivedPacket));
+  Serial.print("Status      : ");
+  Serial.println(espNowStatus);
 
-  if (packetQueue == nullptr) {
-    Serial.println("Failed to create packet queue.");
-    return;
-  }
+  Serial.print("Peers       : ");
+  Serial.println(peerCount);
 
-  if (esp_now_register_recv_cb(onDataReceived) != ESP_OK) {
-    Serial.println("Failed to register receive callback.");
-    return;
-  }
-
-  Serial.println("ESP-NOW listening.");
+  Serial.println("=================================");
 }
 
 // ============================================================
@@ -1089,77 +1286,29 @@ void loop() {
     ReceivedPacket packet{};
 
     if (xQueueReceive(packetQueue, &packet, 0) == pdTRUE) {
-      Serial.print("Packet length: ");
-      Serial.print(packet.length);
-      Serial.println(" bytes");
-
-      Serial.print("RSSI: ");
-      Serial.print(packet.rssi);
-      Serial.println(" dBm");
-
-      if (printPacketHex) {
-        Serial.print("Packet content: ");
-        printHex(packet.payload, packet.length);
-      }
-
-      ByteReader reader = { packet.payload, packet.length, 0, false };
-
-      PacketHeader header{};
-
-      DecodeResult headerResult = checkHeader(reader, header);
-
-      if (headerResult != DecodeOk) {
-
-        Serial.print("WARNING: Header rejected, result ");
-        Serial.print(headerResult);
-        Serial.println();
-      } else {
-
-        Serial.print("Node ID     : ");
-        Serial.println(header.nodeId);
-        Serial.print("Session ID  : ");
-        Serial.println(header.senderSessionId, HEX);
-        Serial.print("Message ID  : ");
-        Serial.println(header.messageId);
-        Serial.print("Message type: ");
-        Serial.println(header.messageType);
-        Serial.print("Payload     : ");
-        Serial.print(header.payloadLength);
-        Serial.println(" bytes");
-
-        switch (header.messageType) {
-          case messageTypeMeasurement:
-            handleMeasurement(reader);
-            break;
-          default:
-            Serial.print("WARNING: Message type not supported: ");
-            Serial.println(header.messageType);
-            break;
-        }
-      }
+      handlePacket(packet);
     }
   }
 
   // ----------------------------------------------------------
-  // RTC TIME
+  // RTC OFFSET FROM PPS
   // ----------------------------------------------------------
 
   if (printTimekeeping) {
 
+    Serial.println();
+    Serial.println("--- Timekeeping ---");
+
     uint8_t hundredths = 0;
 
+    Serial.print("RTC offset  : ");
+
     if (!readI2CRegisters(rv8803Address, rv8803HundredthsReg, &hundredths, 1)) {
-      Serial.println("Failed to read RTC hundredths register.");
+      Serial.println("UNAVAILABLE (read failed)");
     } else {
       uint16_t rtcMs = convertFromBcd(hundredths) * 10;
 
       uint32_t ppsMs = ((micros() - lastPpsUs) / 1000);
-
-      Serial.print("RTC ms: ");
-      Serial.print(rtcMs);
-      Serial.print(" | PPS ms: ");
-      Serial.print(ppsMs);
-      Serial.print(" | Difference ms: ");
 
       if (ppsCount > 0 && ppsMs < 1000) {
 
@@ -1172,9 +1321,16 @@ void loop() {
           diffMs -= 1000;
         }
 
-        Serial.println(diffMs);
+        Serial.print(diffMs);
+        Serial.print(" ms (RTC ");
+        Serial.print(rtcMs);
+        Serial.print(" ms, PPS ");
+        Serial.print(ppsMs);
+        Serial.println(" ms)");
       } else {
-        Serial.println("No recent PPS");
+        Serial.print("N/A (no recent PPS, RTC ");
+        Serial.print(rtcMs);
+        Serial.println(" ms)");
       }
     }
   }
@@ -1186,15 +1342,29 @@ void loop() {
   uint8_t navPvtMsg[navPvtMsgLen];
   SensorError gnssError = SensorError::None;
 
-  // Send NAV-PVT poll to GNSS and print results
+  // Poll the GNSS for the time, sync the RTC to it when due, and print its status if enabled
   if (!pollNavPvt(navPvtMsg, gnssError)) {
-    Serial.print("GNSS NAV-PVT poll failed: ");
-    Serial.println(sensorErrorText(gnssError));
 
-    if (!disableNmea()) {
-      Serial.println("Failed to send UBX message (disable NMEA) to GNSS device.");
+    bool nmeaDisabled = disableNmea();
+
+    // Report only the first failure in a run, so a missing GNSS doesn't fill the log
+    if (gnssResponding) {
+      Serial.print("WARNING: GNSS poll failed (");
+      Serial.print(sensorErrorText(gnssError));
+      Serial.println(")");
+
+      if (!nmeaDisabled) {
+        Serial.println("WARNING: GNSS NMEA disable could not be resent");
+      }
+
+      gnssResponding = false;
     }
   } else {
+
+    if (!gnssResponding) {
+      Serial.println("GNSS        : Responding again");
+      gnssResponding = true;
+    }
 
     NavPvtData navPvt{};
     decodeNavPvt(navPvtMsg, navPvt);
@@ -1219,51 +1389,57 @@ void loop() {
 
       if (ppsCount != ppsCountBefore) {
         if (!writeRtcTime(rtcSyncTime)) {
-          Serial.println("Failed to set RTC.");
+          Serial.println("WARNING: RTC sync failed");
         } else {
           rtcSynced = true;
           lastRtcSyncMs = millis();
-          Serial.println("RTC set.");
+          Serial.print("RTC synced  : ");
+          printUtcDateTime(rtcSyncTime);
         }
       } else {
-        Serial.println("Timed out waiting for PPS.");
+        Serial.println("WARNING: RTC sync timed out waiting for PPS");
       }
     }
 
     if (printTimekeeping) {
+      Serial.print("GNSS time   : ");
       Serial.print(weekdayNamesShort[navPvt.utc.weekday]);
       Serial.print(" ");
-
       printUtcDateTime(navPvt.utc);
 
-      Serial.print("Data valid: ");
-      Serial.print("date ");
+      Serial.print("GNSS flags  : date ");
       Serial.print(navPvt.dateValid ? "Y" : "N");
       Serial.print(" | time ");
       Serial.print(navPvt.timeValid ? "Y" : "N");
       Serial.print(" | resolved ");
       Serial.print(navPvt.utcResolved ? "Y" : "N");
-      Serial.print(" | GNSS fix ");
+      Serial.print(" | fix ");
       Serial.print(navPvt.gnssFixOk ? "Y" : "N");
       Serial.print(" | date confirmed ");
       Serial.print(navPvt.dateConfirmed ? "Y" : "N");
       Serial.print(" | time confirmed ");
-      Serial.print(navPvt.timeConfirmed ? "Y" : "N");
-      Serial.print(" | GNSS time/date accurate ");
-      Serial.println(gnssTimeDateAccurate ? "Y" : "N");
+      Serial.println(navPvt.timeConfirmed ? "Y" : "N");
 
-      Serial.print("tAcc: ");
+      Serial.print("GNSS status : ");
+      Serial.print(gnssTimeDateAccurate ? "accurate" : "not accurate");
+      Serial.print(" | tAcc ");
       Serial.print(navPvt.timeAccuracyNs);
-      Serial.print(" ns | Fix type: ");
+      Serial.print(" ns | fix type ");
       Serial.print(navPvt.fixType);
-      Serial.print(" | Satellite count: ");
+      Serial.print(" | satellites ");
       Serial.print(navPvt.numSV);
-      Serial.print(" | PPS count: ");
+      Serial.print(" | PPS count ");
       Serial.print(ppsCount);
-      Serial.print(" | Last PPS ago: ");
-      Serial.print((micros() - lastPpsUs) / 1000);
-      Serial.println(" ms");
+
+      if (ppsCount > 0) {
+        Serial.print(" | last PPS ");
+        Serial.print((micros() - lastPpsUs) / 1000);
+        Serial.println(" ms ago");
+      } else {
+        Serial.println();
+      }
     }
   }
+
   delay(1000);
 }
