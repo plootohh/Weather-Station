@@ -18,7 +18,7 @@
 // ---------------------
 
 constexpr bool enableDeepSleep = true;  // Deep sleep between measurements
-constexpr bool waitForSerial = false;   // Wait for a serial connection on startup
+constexpr bool waitForSerial = true;   // Wait for a serial connection on startup
 constexpr uint32_t waitForSerialTimeoutMs = 2000;
 
 // ---------------------
@@ -74,9 +74,20 @@ constexpr uint32_t sht45ConversionMs = 10;
 
 constexpr uint8_t espNowChannel = 6;
 
+// The hub's Petrel node ID and MAC address; an ACK or NACK is accepted only if it matches both
+constexpr uint16_t hubNodeId = 1;
+
 constexpr uint8_t hubMac[6] = {
   0x68, 0xEE, 0x8F, 0xD8, 0xEF, 0x94
 };
+
+// ---------------------
+// Delivery
+// ---------------------
+
+constexpr uint8_t maxSendAttempts = 3;       // Send attempts per message before the batch is kept for the next transmission
+constexpr uint32_t responseTimeoutMs = 100;  // Time to wait for an ACK or NACK after each attempt
+constexpr uint32_t retryJitterMs = 30;       // Up to this much random time added before a retry, so nodes retrying at once drift apart
 
 // ============================================================
 // TYPES
@@ -91,25 +102,6 @@ enum class SensorError : uint8_t {
   InvalidValue = 4,
   ChecksumFailed = 5
 };
-
-const char *sensorErrorText(SensorError error) {
-  switch (error) {
-    case SensorError::None:
-      return "None";
-    case SensorError::NotInitialised:
-      return "Not initialised";
-    case SensorError::CommunicationFailed:
-      return "Communication failed";
-    case SensorError::Timeout:
-      return "Timeout";
-    case SensorError::InvalidValue:
-      return "Invalid value";
-    case SensorError::ChecksumFailed:
-      return "Checksum failed";
-    default:
-      return "Unknown error";
-  }
-}
 
 // One measurement cycle's readings
 struct SensorNodeReading {
@@ -140,6 +132,48 @@ struct NodeDiagnostics {
   uint32_t missedDeadlines;
 };
 
+// ESP-NOW packet, passed from the receive callback to waitForResponse()
+struct ReceivedPacket {
+  uint8_t senderMac[6];
+  uint16_t length;
+  uint8_t payload[maxPacketSize];
+};
+
+// The hub's reply to one send attempt
+enum class ResponseResult : uint8_t {
+  Ack,
+  Nack,
+  Timeout
+};
+
+// Outcome of sending a batch, after every attempt
+enum class DeliveryResult : uint8_t {
+  Acked,
+  Nacked,
+  NoResponse,
+  BuildFailed
+};
+
+// Name of a sensor error, for printing
+const char *sensorErrorText(SensorError error) {
+  switch (error) {
+    case SensorError::None:
+      return "None";
+    case SensorError::NotInitialised:
+      return "Not initialised";
+    case SensorError::CommunicationFailed:
+      return "Communication failed";
+    case SensorError::Timeout:
+      return "Timeout";
+    case SensorError::InvalidValue:
+      return "Invalid value";
+    case SensorError::ChecksumFailed:
+      return "Checksum failed";
+    default:
+      return "Unknown error";
+  }
+}
+
 // ============================================================
 // GLOBAL STATE
 // ============================================================
@@ -154,6 +188,7 @@ const char *tmp119MeasurementError = nullptr;
 // Radio state
 bool espNowActive = false;
 QueueHandle_t deliveryStatusQueue = nullptr;
+QueueHandle_t responseQueue = nullptr;
 
 // Retained across deep sleep
 RTC_DATA_ATTR uint64_t nextMeasurementMs = 0;
@@ -520,6 +555,26 @@ bool buildMeasurementPacket(ByteWriter &writer) {
     batchCount);
 }
 
+// Name of a NACK reason, for printing
+const char *nackReasonText(uint8_t reason) {
+  switch (reason) {
+    case DecodeUnsupportedVersion:
+      return "Unsupported protocol version";
+    case DecodeUnsupportedType:
+      return "Unsupported message type";
+    case DecodeInvalidLength:
+      return "Invalid payload length";
+    case DecodeMalformedPayload:
+      return "Malformed payload";
+    case nackReasonReceiverBusy:
+      return "Receiver busy";
+    case nackReasonStorageUnavailable:
+      return "Storage unavailable";
+    default:
+      return "Unknown";
+  }
+}
+
 // ============================================================
 // ESP-NOW
 // ============================================================
@@ -534,6 +589,26 @@ void onDataSent(
   }
 }
 
+// Receive callback: copy each packet into the queue for waitForResponse()
+void onDataReceived(
+  const esp_now_recv_info_t *info,
+  const uint8_t *data,
+  int len) {
+
+  if (responseQueue == nullptr || info == nullptr || info->src_addr == nullptr || data == nullptr || len <= 0 || len > (int)maxPacketSize) {
+    return;
+  }
+
+  ReceivedPacket packet{};
+
+  memcpy(packet.senderMac, info->src_addr, 6);
+  memcpy(packet.payload, data, len);
+
+  packet.length = (uint16_t)len;
+
+  xQueueSend(responseQueue, &packet, 0);
+}
+
 // Start Wi-Fi and ESP-NOW, and register the hub as a peer
 bool initialiseRadio() {
 
@@ -544,6 +619,16 @@ bool initialiseRadio() {
 
   if (deliveryStatusQueue == nullptr) {
     Serial.println("Send result queue creation failed.");
+    return false;
+  }
+
+  // Create the response queue if it doesn't exist already
+  if (responseQueue == nullptr) {
+    responseQueue = xQueueCreate(4, sizeof(ReceivedPacket));
+  }
+
+  if (responseQueue == nullptr) {
+    Serial.println("Response queue creation failed.");
     return false;
   }
 
@@ -578,6 +663,11 @@ bool initialiseRadio() {
 
   if (esp_now_register_send_cb(onDataSent) != ESP_OK) {
     Serial.println("Send callback registration failed.");
+    return false;
+  }
+
+  if (esp_now_register_recv_cb(onDataReceived) != ESP_OK) {
+    Serial.println("Receive callback registration failed.");
     return false;
   }
 
@@ -675,9 +765,141 @@ bool sendPacket(const uint8_t *data, size_t length) {
     return false;
   }
 
-  Serial.println("Packet transmitted successfully.");
-
   return true;
+}
+
+// ============================================================
+// DELIVERY
+// ============================================================
+
+// Wait up to waitMs for the hub's ACK or NACK to messageId, ignoring any other packet that arrives
+ResponseResult waitForResponse(uint32_t messageId, uint32_t waitMs, uint8_t &nackReason) {
+
+  uint32_t startMs = millis();
+
+  while (true) {
+
+    uint32_t elapsedMs = (uint32_t)(millis() - startMs);
+
+    if (elapsedMs >= waitMs) {
+      return ResponseResult::Timeout;
+    }
+
+    ReceivedPacket packet{};
+
+    if (xQueueReceive(responseQueue, &packet, pdMS_TO_TICKS(waitMs - elapsedMs)) != pdTRUE) {
+      return ResponseResult::Timeout;
+    }
+
+    // Accept only the hub: matching MAC address, valid header and the hub's node ID
+    if (memcmp(packet.senderMac, hubMac, sizeof(hubMac)) != 0) {
+      continue;
+    }
+
+    ByteReader reader = { packet.payload, packet.length, 0, false };
+    PacketHeader header{};
+
+    if (checkHeader(reader, header) != DecodeOk || header.nodeId != hubNodeId) {
+      continue;
+    }
+
+    if (header.messageType != messageTypeAck && header.messageType != messageTypeNack) {
+      continue;
+    }
+
+    AckNack response{};
+
+    if (decodeAckNack(reader, response) != DecodeOk) {
+      continue;
+    }
+
+    // A reply to a different message, such as one from before a reboot
+    if (response.ackedSessionId != sessionId || response.ackedMessageId != messageId) {
+      continue;
+    }
+
+    if (header.messageType == messageTypeAck) {
+      return ResponseResult::Ack;
+    }
+
+    nackReason = response.flagsOrReason;
+    return ResponseResult::Nack;
+  }
+}
+
+// Send the batch to the hub as one message, resending it until it is ACKed or the attempts run out
+DeliveryResult deliverBatch() {
+
+  uint8_t packet[maxPacketSize];
+  DeliveryResult result = DeliveryResult::NoResponse;
+
+  Serial.print("Message ID  : ");
+  Serial.println(nextMessageId);
+
+  for (uint8_t attempt = 1; attempt <= maxSendAttempts; attempt++) {
+
+    // Rebuilt on every attempt so the send timestamp is current; the message ID and records stay the same
+    ByteWriter writer = { packet, sizeof(packet), 0, false };
+
+    if (!buildMeasurementPacket(writer)) {
+      Serial.println("WARNING: Measurement packet build failed.");
+      return DeliveryResult::BuildFailed;
+    }
+
+    if (attempt == 1) {
+      Serial.print("Packet size : ");
+      Serial.print(writer.position);
+      Serial.println(" bytes");
+
+      printHex(packet, writer.position);
+    }
+
+    // Before a retry, wait a random extra amount
+    uint32_t waitMs = responseTimeoutMs;
+
+    if (attempt < maxSendAttempts) {
+      waitMs += esp_random() % (retryJitterMs + 1);
+    }
+
+    uint32_t attemptStartMs = millis();
+
+    bool delivered = sendPacket(packet, writer.position);
+
+    uint8_t nackReason = 0;
+    ResponseResult response = waitForResponse(nextMessageId, waitMs, nackReason);
+
+    Serial.print("Attempt ");
+    Serial.print(attempt);
+    Serial.print("   : ");
+
+    if (response == ResponseResult::Ack) {
+      Serial.print("ACK in ");
+      Serial.print((uint32_t)(millis() - attemptStartMs));
+      Serial.println(" ms");
+      return DeliveryResult::Acked;
+    }
+
+    if (response == ResponseResult::Nack) {
+      Serial.print("NACK, reason ");
+      Serial.print(nackReason);
+      Serial.print(" (");
+      Serial.print(nackReasonText(nackReason));
+      Serial.println(")");
+
+      // Only a busy hub is worth retrying straight away; for any other reason the same packet would be rejected again
+      if (nackReason != nackReasonReceiverBusy) {
+        return DeliveryResult::Nacked;
+      }
+
+      result = DeliveryResult::Nacked;
+      continue;
+    }
+
+    Serial.println(delivered ? "Reached hub radio, no response" : "Not delivered");
+    result = DeliveryResult::NoResponse;
+  }
+
+  return result;
 }
 
 // ============================================================
@@ -878,6 +1100,8 @@ void loop() {
   if (batchCount < batchSize) {
     batch[batchCount] = reading;
     batchCount++;
+  } else {
+    Serial.println("WARNING: Batch full of unsent readings, this reading was not stored");
   }
 
   // ----------------------------------------------------------
@@ -1040,34 +1264,39 @@ void loop() {
 
     Serial.println("=================================");
 
-    // Transmit batch as a Petrel measurement packet
-    uint8_t packet[maxPacketSize];
-
-    ByteWriter writer = { packet, sizeof(packet), 0, false };
-
+    // Send the batch to the hub; it is released only once the hub ACKs it
     if (initialiseRadio()) {
-      if (buildMeasurementPacket(writer)) {
 
-        Serial.print("Packet size : ");
-        Serial.print(writer.position);
-        Serial.println(" bytes");
+      DeliveryResult delivery = deliverBatch();
 
-        printHex(packet, writer.position);
+      Serial.print("Delivery    : ");
 
-        sendPacket(packet, writer.position);
-
-        nextMessageId++;
-      } else {
-        Serial.println("WARNING: Measurement packet build failed.");
+      switch (delivery) {
+        case DeliveryResult::Acked:
+          Serial.println("ACKed, batch released");
+          batchCount = 0;
+          break;
+        case DeliveryResult::Nacked:
+          Serial.println("NACKed, batch kept");
+          break;
+        case DeliveryResult::NoResponse:
+          Serial.println("No ACK, batch kept");
+          break;
+        case DeliveryResult::BuildFailed:
+          Serial.println("Packet could not be built, batch discarded");
+          batchCount = 0;
+          break;
       }
+
+      // Every attempt above was the same message; the next transmission is a new one
+      nextMessageId++;
+    } else {
+      Serial.println("Delivery    : Radio unavailable, batch kept");
     }
 
     if (shutdownRadio()) {
       Serial.println("Radio shutdown successful.");
     }
-
-    // Reset batch after processing
-    batchCount = 0;
   }
 
   // ----------------------------------------------------------

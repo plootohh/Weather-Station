@@ -208,7 +208,7 @@ uint32_t lastRtcSyncMs = 0;
 volatile uint32_t ppsCount = 0;
 volatile uint32_t lastPpsUs = 0;
 
-// Rtc sync waiting for the next PPS, set up by handleNavPvt(), completed by checkRtcSync()
+// RTC sync waiting for the next PPS, set up by handleNavPvt(), completed by checkRtcSync()
 bool rtcSyncPending = false;
 UtcDateTime rtcSyncTime{};    // UTC time to write when the next PPS arrives
 uint32_t rtcSyncPpsCount = 0; // ppsCount when the sync was set up
@@ -945,8 +945,8 @@ const char *messageTypeText(uint8_t type) {
   }
 }
 
-// Decode a measurement payload and print its contents, call after checkHeader
-bool handleMeasurement(ByteReader &reader) {
+// Decode a measurement payload and print its contents, returning the result for the ACK or NACK; call after checkHeader
+DecodeResult handleMeasurement(ByteReader &reader) {
 
   static MeasurementRecord records[maxRecordsPerPacket];
   MeasurementBatch batch{};
@@ -957,7 +957,7 @@ bool handleMeasurement(ByteReader &reader) {
     Serial.print("WARNING: Payload rejected (result ");
     Serial.print(payloadResult);
     Serial.println(")");
-    return false;
+    return payloadResult;
   }
 
   Serial.print("Send time   : ");
@@ -1012,7 +1012,7 @@ bool handleMeasurement(ByteReader &reader) {
       Serial.println(" °C");
     }
   }
-  return true;
+  return DecodeOk;
 }
 
 // Print a received packet, check its header and pass it on by message type
@@ -1080,15 +1080,29 @@ void handlePacket(const ReceivedPacket &packet) {
       Serial.println("'s entry, packet ignored");
     } else {
       switch (header.messageType) {
-        case messageTypeMeasurement:
-          if (handleMeasurement(reader)) {
+        case messageTypeMeasurement: {
+          DecodeResult result = handleMeasurement(reader);
+
+          if (result == DecodeOk) {
             if (!sendAck(peer->mac, header)) {
               Serial.println("WARNING: ACK failed to send");
             }
+          } else if (!sendNack(peer->mac, header, result)) {
+            Serial.println("WARNING: NACK failed to send");
           }
+          break;
+        }
+        case messageTypeAck:
+        case messageTypeNack:
+          // ACKs and NACKs are never answered, and the hub doesn't expect any
+          Serial.println("WARNING: Unexpected ACK/NACK, ignored");
           break;
         default:
           Serial.println("WARNING: Message type not supported");
+
+          if (!sendNack(peer->mac, header, DecodeUnsupportedType)) {
+            Serial.println("WARNING: NACK failed to send");
+          }
           break;
       }
     }
@@ -1187,6 +1201,37 @@ bool sendAck(const uint8_t *destinationMac, const PacketHeader &header) {
 
   if (printPacketHex) {
     Serial.print("ACK hex     : ");
+    printHex(buffer, writer.position);
+  }
+
+  nextMessageId++;
+
+  return true;
+}
+
+// Build a NACK with the given reason for the packet described by header and send it to destinationMac
+bool sendNack(const uint8_t *destinationMac, const PacketHeader &header, uint8_t reason) {
+
+  uint8_t buffer[headerSize + ackNackPayloadSize];
+
+  ByteWriter writer = { buffer, sizeof(buffer), 0, false };
+
+  if (!writeNack(writer, nodeId, sessionId, nextMessageId, header.senderSessionId, header.messageId, reason)) {
+    return false;
+  }
+
+  if (esp_now_send(destinationMac, buffer, writer.position) != ESP_OK) {
+    return false;
+  }
+
+  Serial.print("NACK        : Sent (message ");
+  Serial.print(nextMessageId);
+  Serial.print(", reason ");
+  Serial.print(reason);
+  Serial.println(")");
+
+  if (printPacketHex) {
+    Serial.print("NACK hex    : ");
     printHex(buffer, writer.position);
   }
 
