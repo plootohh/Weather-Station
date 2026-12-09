@@ -18,8 +18,9 @@
 
 constexpr bool waitForSerial = true;  // Wait for a serial connection on startup
 constexpr uint32_t waitForSerialTimeoutMs = 5000;
-constexpr bool printTimekeeping = true;  // Print RTC and GNSS status every poll
-constexpr bool printPacketHex = true;    // Print the raw bytes of each received packet in hex
+constexpr bool printTimekeeping = true;   // Print RTC and GNSS status every poll
+constexpr bool printPacketHex = true;     // Print the raw bytes of each received packet in hex
+constexpr uint32_t testDropAckEvery = 0;  // For testing - drops the ACK for every Nth message ID, set 0 to disable
 
 // ---------------------
 // Identity
@@ -58,7 +59,7 @@ constexpr uint8_t rv8803Address = 0x32;
 // Registers
 constexpr uint8_t rv8803SecondsReg = 0x00;  // 0x00-0x06: seconds, minutes, hours, weekday, date, month, year
 constexpr uint8_t rv8803FlagReg = 0x0E;
-constexpr uint8_t rv8803HundredthsReg = 0x10;
+constexpr uint8_t rv8803HundredthsReg = 0x10;  // 0x10-0x17: hundredths, then a copy of seconds to year
 
 // Flag masks
 constexpr uint8_t rv8803V1fMask = 0x01;  // Temperature compensation stopped
@@ -140,6 +141,7 @@ struct ReceivedPacket {
   int8_t rssi;
   uint16_t length;
   uint8_t payload[maxPacketSize];
+  uint32_t arrivalMs;
 };
 
 struct UtcDateTime {
@@ -149,6 +151,7 @@ struct UtcDateTime {
   uint8_t hour;
   uint8_t minute;
   uint8_t second;
+  uint16_t millisecond;
   uint8_t weekday;
 };
 
@@ -169,6 +172,12 @@ struct NavPvtData {
 struct Peer {
   uint16_t nodeId;
   uint8_t mac[6];
+};
+
+// Last reading stored from a node, for recognising duplicates
+struct NodeHistory {
+  uint64_t acquisitionSessionId;
+  uint32_t lastSequence;
 };
 
 // ============================================================
@@ -201,6 +210,9 @@ const Peer *findPeer(uint16_t peerNodeId) {
 uint64_t sessionId = 0;
 uint32_t nextMessageId = 1;
 
+// One entry per node, in the same order as the peer table
+NodeHistory nodeHistory[peerCount];
+
 bool bmp581Ready = false;
 
 bool rtcSynced = false;
@@ -210,8 +222,8 @@ volatile uint32_t lastPpsUs = 0;
 
 // RTC sync waiting for the next PPS, set up by handleNavPvt(), completed by checkRtcSync()
 bool rtcSyncPending = false;
-UtcDateTime rtcSyncTime{};    // UTC time to write when the next PPS arrives
-uint32_t rtcSyncPpsCount = 0; // ppsCount when the sync was set up
+UtcDateTime rtcSyncTime{};     // UTC time to write when the next PPS arrives
+uint32_t rtcSyncPpsCount = 0;  // ppsCount when the sync was set up
 uint32_t rtcSyncArmedMs = 0;
 
 // Whether the last GNSS poll succeeded, so a failure is reported once rather than every poll
@@ -462,23 +474,24 @@ bool writeRtcTime(const UtcDateTime &datetime) {
   return true;
 }
 
-// Read date/time registers on the RTC
+// Read the RTC's date and time, including hundredths of a second, in one read so the values can't roll over in between
 bool readRtcTime(UtcDateTime &datetime) {
 
-  uint8_t datetimeBytes[7];
+  uint8_t datetimeBytes[8];
 
-  if (!readI2CRegisters(rv8803Address, rv8803SecondsReg, datetimeBytes, 7)) {
+  if (!readI2CRegisters(rv8803Address, rv8803HundredthsReg, datetimeBytes, 8)) {
     Serial.println("Failed to read RTC time & calendar register.");
     return false;
   }
 
-  datetime.second = convertFromBcd(datetimeBytes[0]);
-  datetime.minute = convertFromBcd(datetimeBytes[1]);
-  datetime.hour = convertFromBcd(datetimeBytes[2]);
+  datetime.millisecond = convertFromBcd(datetimeBytes[0]) * 10;
+  datetime.second = convertFromBcd(datetimeBytes[1]);
+  datetime.minute = convertFromBcd(datetimeBytes[2]);
+  datetime.hour = convertFromBcd(datetimeBytes[3]);
 
   datetime.weekday = 7;
   for (uint8_t i = 0; i < 7; i++) {
-    if ((datetimeBytes[3] & (1 << i)) != 0) {
+    if ((datetimeBytes[4] & (1 << i)) != 0) {
       datetime.weekday = i;
     }
   }
@@ -487,9 +500,9 @@ bool readRtcTime(UtcDateTime &datetime) {
     return false;
   }
 
-  datetime.date = convertFromBcd(datetimeBytes[4]);
-  datetime.month = convertFromBcd(datetimeBytes[5]);
-  datetime.year = convertFromBcd(datetimeBytes[6]) + 2000;
+  datetime.date = convertFromBcd(datetimeBytes[5]);
+  datetime.month = convertFromBcd(datetimeBytes[6]);
+  datetime.year = convertFromBcd(datetimeBytes[7]) + 2000;
 
   return true;
 }
@@ -936,6 +949,8 @@ const char *messageTypeText(uint8_t type) {
   switch (type) {
     case messageTypeMeasurement:
       return "Measurement";
+    case messageTypeTimeSync:
+      return "Time sync";
     case messageTypeAck:
       return "ACK";
     case messageTypeNack:
@@ -945,11 +960,10 @@ const char *messageTypeText(uint8_t type) {
   }
 }
 
-// Decode a measurement payload and print its contents, returning the result for the ACK or NACK; call after checkHeader
-DecodeResult handleMeasurement(ByteReader &reader) {
+// Decode a measurement payload into `batch` and print each reading not already in the node's history, dated from the packet's arrival time; returns the result for the ACK or NACK; call after checkHeader
+DecodeResult handleMeasurement(ByteReader &reader, NodeHistory &history, uint64_t arrivalEpochMs, bool arrivalKnown, const PacketHeader &header, MeasurementBatch &batch) {
 
   static MeasurementRecord records[maxRecordsPerPacket];
-  MeasurementBatch batch{};
 
   DecodeResult payloadResult = decodeMeasurement(reader, batch, records, maxRecordsPerPacket);
 
@@ -974,8 +988,23 @@ DecodeResult handleMeasurement(ByteReader &reader) {
   Serial.print("Records     : ");
   Serial.println(batch.recordCount);
 
+  uint8_t newReadings = 0;
+  uint8_t duplicateReadings = 0;
+
   for (uint8_t i = 0; i < batch.recordCount; i++) {
     const MeasurementRecord &record = records[i];
+
+    if (batch.acquisitionSessionId == history.acquisitionSessionId && record.sequence <= history.lastSequence) {
+
+      duplicateReadings++;
+
+      Serial.print("Record ");
+      Serial.print(i + 1);
+      Serial.print(": sequence ");
+      Serial.print(record.sequence);
+      Serial.println(", duplicate, skipped");
+      continue;
+    }
 
     Serial.println();
     Serial.print("Record ");
@@ -991,6 +1020,28 @@ DecodeResult handleMeasurement(ByteReader &reader) {
     } else {
       Serial.println("N/A");
     }
+
+    // Reading time = arrival time - (send timestamp - reading timestamp)
+    Serial.print("  Time      : ");
+    if (!arrivalKnown) {
+      Serial.println("N/A (arrival time unknown)");
+    } else if (!batch.sendTimestampValid || !record.timestampValid) {
+      Serial.println("N/A (no timestamp)");
+    } else if (batch.acquisitionSessionId != header.senderSessionId) {
+      Serial.println("N/A (earlier session)");
+    } else if (record.timestampMs > batch.sendTimestampMs) {
+      Serial.println("N/A (timestamp after send)");
+    } else {
+      uint64_t ageMs = batch.sendTimestampMs - record.timestampMs;
+      UtcDateTime recordTime{};
+
+      if (epochMsToUtc(arrivalEpochMs - ageMs, recordTime)) {
+        printUtcDateTime(recordTime);
+      } else {
+        Serial.println("N/A (out of range)");
+      }
+    }
+    newReadings++;
 
     uint16_t raw = 0;
 
@@ -1011,7 +1062,15 @@ DecodeResult handleMeasurement(ByteReader &reader) {
       Serial.print(convertSht45Temperature(raw), 2);
       Serial.println(" °C");
     }
+    history.acquisitionSessionId = batch.acquisitionSessionId;
+    history.lastSequence = record.sequence;
   }
+  Serial.print("Stored      : ");
+  Serial.print(newReadings);
+  Serial.print(" new | ");
+  Serial.print(duplicateReadings);
+  Serial.println(" duplicate");
+
   return DecodeOk;
 }
 
@@ -1031,6 +1090,18 @@ void handlePacket(const ReceivedPacket &packet) {
   Serial.print("RSSI        : ");
   Serial.print(packet.rssi);
   Serial.println(" dBm");
+
+  uint64_t arrivalEpochMs = 0;
+  UtcDateTime arrivalTime{};
+
+  bool arrivalKnown = millisToEpochMs(packet.arrivalMs, arrivalEpochMs);
+
+  Serial.print("Arrived     : ");
+  if (arrivalKnown && epochMsToUtc(arrivalEpochMs, arrivalTime)) {
+    printUtcDateTime(arrivalTime);
+  } else {
+    Serial.println("N/A");
+  }
 
   if (printPacketHex) {
     Serial.print("Packet hex  : ");
@@ -1080,22 +1151,40 @@ void handlePacket(const ReceivedPacket &packet) {
       Serial.println("'s entry, packet ignored");
     } else {
       switch (header.messageType) {
-        case messageTypeMeasurement: {
-          DecodeResult result = handleMeasurement(reader);
+        case messageTypeMeasurement:
+          {
+            uint8_t peerIndex = peer - peers;
+            MeasurementBatch batch{};
 
-          if (result == DecodeOk) {
-            if (!sendAck(peer->mac, header)) {
-              Serial.println("WARNING: ACK failed to send");
+            DecodeResult result = handleMeasurement(reader, nodeHistory[peerIndex], arrivalEpochMs, arrivalKnown, header, batch);
+
+            // Sent before the ACK, so it arrives while the node is still waiting for a reply
+            if (result == DecodeOk && batch.timeSyncRequested) {
+              if (!arrivalKnown) {
+                Serial.println("Time sync   : Not sent (arrival time unknown)");
+              } else if (!batch.sendTimestampValid) {
+                Serial.println("Time sync   : Not sent (no send timestamp)");
+              } else if (!sendTimeSync(peer->mac, header, batch.sendTimestampMs, arrivalEpochMs)) {
+                Serial.println("WARNING: Time sync failed to send");
+              }
             }
-          } else if (!sendNack(peer->mac, header, result)) {
-            Serial.println("WARNING: NACK failed to send");
+
+            if (result == DecodeOk) {
+              if (testDropAckEvery != 0 && header.messageId % testDropAckEvery == 0) {
+                Serial.println("ACK         : Dropped (test)");
+              } else if (!sendAck(peer->mac, header)) {
+                Serial.println("WARNING: ACK failed to send");
+              }
+            } else if (!sendNack(peer->mac, header, result)) {
+              Serial.println("WARNING: NACK failed to send");
+            }
+            break;
           }
-          break;
-        }
         case messageTypeAck:
         case messageTypeNack:
-          // ACKs and NACKs are never answered, and the hub doesn't expect any
-          Serial.println("WARNING: Unexpected ACK/NACK, ignored");
+        case messageTypeTimeSync:
+          // ACKs, NACKs and Time syncs are never answered, and the hub doesn't expect any
+          Serial.println("WARNING: Unexpected reply, ignored");
           break;
         default:
           Serial.println("WARNING: Message type not supported");
@@ -1116,16 +1205,13 @@ void handlePacket(const ReceivedPacket &packet) {
 // ============================================================
 
 // Receive callback: copy each valid packet into the queue for loop() to handle
-void onDataReceived(
-  const esp_now_recv_info_t *info,
-  const uint8_t *data,
-  int len) {
+void onDataReceived(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
 
   if (packetQueue == nullptr || info == nullptr || info->src_addr == nullptr || data == nullptr || len <= 0 || len > (int)maxPacketSize) {
     return;
   }
-
   ReceivedPacket packet{};
+  packet.arrivalMs = millis();
 
   memcpy(packet.senderMac, info->src_addr, 6);
   memcpy(packet.payload, data, len);
@@ -1201,6 +1287,35 @@ bool sendAck(const uint8_t *destinationMac, const PacketHeader &header) {
 
   if (printPacketHex) {
     Serial.print("ACK hex     : ");
+    printHex(buffer, writer.position);
+  }
+
+  nextMessageId++;
+
+  return true;
+}
+
+// Build a Time sync telling the sender of the packet described by header when it arrived, and send it to destinationMac
+bool sendTimeSync(const uint8_t *destinationMac, const PacketHeader &header, uint64_t requestSendTimestampMs, uint64_t arrivalEpochMs) {
+
+  uint8_t buffer[headerSize + timeSyncPayloadSize];
+
+  ByteWriter writer = { buffer, sizeof(buffer), 0, false };
+
+  if (!writeTimeSync(writer, nodeId, sessionId, nextMessageId, header.senderSessionId, header.messageId, requestSendTimestampMs, arrivalEpochMs)) {
+    return false;
+  }
+
+  if (esp_now_send(destinationMac, buffer, writer.position) != ESP_OK) {
+    return false;
+  }
+
+  Serial.print("Time sync   : Sent (message ");
+  Serial.print(nextMessageId);
+  Serial.println(")");
+
+  if (printPacketHex) {
+    Serial.print("Sync hex    : ");
     printHex(buffer, writer.position);
   }
 
@@ -1294,7 +1409,7 @@ void printTwoDigits(uint8_t num) {
   Serial.print(num);
 }
 
-// Print date/time in YYYY-MM-DD format
+// Print date/time in YYYY-MM-DD hh:mm:ss.sss format
 void printUtcDateTime(const UtcDateTime &datetime) {
 
   Serial.print(datetime.year);
@@ -1313,6 +1428,15 @@ void printUtcDateTime(const UtcDateTime &datetime) {
   Serial.print(":");
 
   printTwoDigits(datetime.second);
+  Serial.print(".");
+
+  if (datetime.millisecond < 100) {
+    Serial.print("0");
+  }
+  if (datetime.millisecond < 10) {
+    Serial.print("0");
+  }
+  Serial.print(datetime.millisecond);
   Serial.println(" UTC");
 }
 
@@ -1331,6 +1455,15 @@ void printMac(const uint8_t *mac) {
   Serial.println();
 }
 
+// Days in each month of a non-leap year
+constexpr uint8_t daysInMonth[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+
+// Days from the Unix epoch (1970-01-01) to 2000-01-01
+constexpr uint32_t daysFrom1970To2000 = 10957;
+
+// Days from 2000-01-01 to 2100-01-01, the range of years the RTC can hold
+constexpr uint32_t daysFrom2000To2100 = 36525;
+
 // Return true if given year is a leap year
 bool isLeapYear(uint16_t year) {
 
@@ -1343,27 +1476,125 @@ bool isLeapYear(uint16_t year) {
   return false;
 }
 
-uint8_t calculateWeekday(const UtcDateTime &datetime) {
+// Count the whole days from 2000-01-01 to the given date
+uint32_t daysSince2000(const UtcDateTime &datetime) {
 
-  uint32_t daysSince2000 = 0;
+  uint32_t days = 0;
 
   for (uint16_t y = 2000; y < datetime.year; y++) {
-    daysSince2000 += isLeapYear(y) ? 366 : 365;
+    days += isLeapYear(y) ? 366 : 365;
   }
 
-  const uint8_t daysInMonth[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-
   for (uint8_t m = 1; m < datetime.month; m++) {
-    daysSince2000 += daysInMonth[m - 1];
+    days += daysInMonth[m - 1];
   }
 
   if (isLeapYear(datetime.year) && datetime.month > 2) {
-    daysSince2000++;
+    days++;
   }
 
-  daysSince2000 += (datetime.date - 1);
+  days += (datetime.date - 1);
 
-  return (daysSince2000 + 5) % 7;
+  return days;
+}
+
+// Weekday of the given date, Monday = 0; 2000-01-01 was a Saturday
+uint8_t calculateWeekday(const UtcDateTime &datetime) {
+
+  return (daysSince2000(datetime) + 5) % 7;
+}
+
+// Convert a UTC date and time to milliseconds since the Unix epoch (1970-01-01)
+uint64_t utcToEpochMs(const UtcDateTime &datetime) {
+
+  uint64_t total = daysSince2000(datetime) + daysFrom1970To2000;
+
+  total = total * 24 + datetime.hour;
+  total = total * 60 + datetime.minute;
+  total = total * 60 + datetime.second;
+  total = total * 1000 + datetime.millisecond;
+
+  return total;
+}
+
+// Convert milliseconds since the Unix epoch back to a UTC date and time; returns false outside 2000 to 2099, the years the RTC can hold
+bool epochMsToUtc(uint64_t epochMs, UtcDateTime &datetime) {
+
+  datetime.millisecond = epochMs % 1000;
+  uint64_t total = epochMs / 1000;
+
+  datetime.second = total % 60;
+  total /= 60;
+
+  datetime.minute = total % 60;
+  total /= 60;
+
+  datetime.hour = total % 24;
+
+  uint64_t daysSince1970 = total / 24;
+
+  if (daysSince1970 < daysFrom1970To2000 || daysSince1970 >= daysFrom1970To2000 + daysFrom2000To2100) {
+    return false;
+  }
+  uint32_t days = daysSince1970 - daysFrom1970To2000;
+
+  datetime.year = 2000;
+  while (true) {
+    uint16_t yearLength = isLeapYear(datetime.year) ? 366 : 365;
+    if (days < yearLength) {
+      break;
+    }
+    days -= yearLength;
+    datetime.year++;
+  }
+
+  datetime.month = 1;
+  while (true) {
+    uint8_t monthLength = daysInMonth[datetime.month - 1];
+    if (datetime.month == 2 && isLeapYear(datetime.year)) {
+      monthLength++;
+    }
+    if (days < monthLength) {
+      break;
+    }
+    days -= monthLength;
+    datetime.month++;
+  }
+
+  datetime.date = days + 1;
+  datetime.weekday = calculateWeekday(datetime);
+
+  return true;
+}
+
+// Convert an earlier millis() value to milliseconds since the Unix epoch using the RTC;
+// returns false if the RTC can't be read or its time isn't valid (V2F flag set)
+bool millisToEpochMs(uint32_t ms, uint64_t &epochMs) {
+
+  uint32_t nowMs = millis();
+
+  UtcDateTime rtcDateTime{};
+
+  bool rtcTimeOk = readRtcTime(rtcDateTime);
+
+  if (!rtcTimeOk) {
+    return false;
+  }
+
+  uint8_t rtcFlags = 0;
+
+  if (!readI2CRegisters(rv8803Address, rv8803FlagReg, &rtcFlags, 1)) {
+    return false;
+  }
+  if ((rtcFlags & rv8803V2fMask) != 0) {
+    return false;
+  }
+
+  uint32_t elapsedMs = nowMs - ms;
+
+  epochMs = utcToEpochMs(rtcDateTime) - elapsedMs;
+
+  return true;
 }
 
 // ============================================================
@@ -1540,7 +1771,7 @@ void loop() {
   // RTC SYNC
   // ----------------------------------------------------------
 
-  // Sync RTC as soon as possible after most a PPS
+  // Sync RTC as soon as possible after a PPS
   checkRtcSync();
 
   // ----------------------------------------------------------

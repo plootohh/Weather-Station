@@ -18,7 +18,7 @@
 // ---------------------
 
 constexpr bool enableDeepSleep = true;  // Deep sleep between measurements
-constexpr bool waitForSerial = true;   // Wait for a serial connection on startup
+constexpr bool waitForSerial = true;    // Wait for a serial connection on startup
 constexpr uint32_t waitForSerialTimeoutMs = 2000;
 
 // ---------------------
@@ -31,11 +31,12 @@ constexpr uint16_t nodeId = 2;  // Petrel node ID, unique per node
 // Timing
 // ---------------------
 
-constexpr uint32_t measurementIntervalMs = 10000;
-constexpr uint8_t batchSize = 3;  // Readings stored before each transmission
+constexpr uint32_t measurementIntervalMs = 20000;
+constexpr uint8_t sendThreshold = 3;  // Readings stored before a send is attempted
 
 constexpr uint32_t bootAllowanceMs = 100;
 constexpr uint32_t wakeMarginMs = waitForSerial ? (waitForSerialTimeoutMs + bootAllowanceMs) : bootAllowanceMs;  // Time reserved before each deadline for waking and booting
+constexpr uint32_t maxDeadlineAheadMs = measurementIntervalMs + measurementIntervalMs / 2;                       // Furthest ahead a valid deadline can be: one interval, plus up to half when moved onto a UTC tick
 
 // ---------------------
 // TMP119 (temperature)
@@ -88,6 +89,9 @@ constexpr uint8_t hubMac[6] = {
 constexpr uint8_t maxSendAttempts = 3;       // Send attempts per message before the batch is kept for the next transmission
 constexpr uint32_t responseTimeoutMs = 100;  // Time to wait for an ACK or NACK after each attempt
 constexpr uint32_t retryJitterMs = 30;       // Up to this much random time added before a retry, so nodes retrying at once drift apart
+constexpr uint8_t bufferCapacity = 56;       // Readings kept in RTC memory until ACKed, oldest overwritten when full
+constexpr uint8_t recordSize = 14 + 3 * 5;   // Record fields, then type, length, status and a 2-byte value for each of the 3 readings
+constexpr uint8_t recordsPerPacket = (maxPacketSize - headerSize - batchInfoSize) / recordSize;
 
 // ============================================================
 // TYPES
@@ -130,6 +134,7 @@ struct NodeDiagnostics {
   uint32_t tmp119InitFailures;
   uint32_t sht45InitFailures;
   uint32_t missedDeadlines;
+  uint32_t overwrittenReadings;
 };
 
 // ESP-NOW packet, passed from the receive callback to waitForResponse()
@@ -190,14 +195,27 @@ bool espNowActive = false;
 QueueHandle_t deliveryStatusQueue = nullptr;
 QueueHandle_t responseQueue = nullptr;
 
+// Time sync received during this wake, for the delivery report
+bool timeSyncReceived = false;
+bool timeSyncFirst = false;        // First since startup, so there was no earlier offset to compare with
+int64_t timeSyncAdjustmentMs = 0;  // Change to the UTC offset made by the latest Time sync
+
+uint32_t wakeTimeMs = 0;
+
 // Retained across deep sleep
 RTC_DATA_ATTR uint64_t nextMeasurementMs = 0;
 RTC_DATA_ATTR NodeDiagnostics diagnostics{};
-RTC_DATA_ATTR SensorNodeReading batch[batchSize];
-RTC_DATA_ATTR uint8_t batchCount = 0;
+RTC_DATA_ATTR SensorNodeReading readingBuffer[bufferCapacity];
+RTC_DATA_ATTR uint8_t bufferStart = 0;
+RTC_DATA_ATTR uint8_t bufferCount = 0;
 RTC_DATA_ATTR uint64_t sessionId = 0;
 RTC_DATA_ATTR uint32_t nextMessageId = 1;
 RTC_DATA_ATTR uint32_t nextSequence = 1;
+RTC_DATA_ATTR bool timeSynced = false;
+RTC_DATA_ATTR int64_t utcOffsetMs = 0;  // UTC ms since 1970 minus sensor clock ms, from the hub's latest Time sync
+RTC_DATA_ATTR uint64_t sensorClockSleepMs = 0;
+RTC_DATA_ATTR uint32_t sleepTimeMs = 0;
+RTC_DATA_ATTR bool sensorClockSleepMsValid = false;
 
 // ============================================================
 // TMP119
@@ -421,7 +439,7 @@ bool waitForMeasurementDeadline() {
     uint64_t waitMs = nextMeasurementMs - nowMs;
 
     // Protect against an invalid waiting duration
-    if (waitMs > measurementIntervalMs) {
+    if (waitMs > maxDeadlineAheadMs) {
       return false;
     }
 
@@ -436,7 +454,16 @@ bool waitForMeasurementDeadline() {
   return true;
 }
 
-// Move the deadline forward by whole intervals until it is in the future, counting any missed
+// Sensor clock time of the UTC tick (a whole multiple of the measurement interval in UTC) nearest to the given sensor clock time
+uint64_t nearestUtcTickMs(uint64_t clockMs) {
+
+  int64_t utcMs = (int64_t)clockMs + utcOffsetMs;
+  int64_t tickUtcMs = ((utcMs + measurementIntervalMs / 2) / measurementIntervalMs) * measurementIntervalMs;
+
+  return (uint64_t)(tickUtcMs - utcOffsetMs);
+}
+
+// Move the deadline forward one interval, onto the nearest UTC tick once synced, then by whole intervals until it is in the future, counting any missed
 bool advanceMeasurementDeadline() {
 
   uint64_t nowMs = 0;
@@ -445,13 +472,19 @@ bool advanceMeasurementDeadline() {
     return false;
   }
 
-  do {
-    nextMeasurementMs += measurementIntervalMs;
+  uint64_t deadlineMs = nextMeasurementMs + measurementIntervalMs;
 
-    if (nextMeasurementMs <= nowMs) {
-      diagnostics.missedDeadlines++;
-    }
-  } while (nextMeasurementMs <= nowMs);
+  // Keeps readings on the same UTC ticks as every other synced node, and absorbs any correction from the latest Time sync
+  if (timeSynced) {
+    deadlineMs = nearestUtcTickMs(deadlineMs);
+  }
+
+  while (deadlineMs <= nowMs) {
+    deadlineMs += measurementIntervalMs;
+    diagnostics.missedDeadlines++;
+  }
+
+  nextMeasurementMs = deadlineMs;
 
   return true;
 }
@@ -474,7 +507,7 @@ bool calculateSleepDurationMs(uint32_t &sleepMs) {
   uint64_t remainingMs = nextMeasurementMs - nowMs;
 
   // Protect against an invalid deadline
-  if (remainingMs > measurementIntervalMs) {
+  if (remainingMs > maxDeadlineAheadMs) {
     return false;
   }
 
@@ -511,18 +544,51 @@ uint64_t generateSessionId() {
 }
 
 // ============================================================
+// READING BUFFER
+// ============================================================
+
+// Write readings to buffer, return 'false' means oldest reading was overwritten
+bool writeToBuffer(const SensorNodeReading &reading) {
+
+  uint8_t slot = (bufferStart + bufferCount) % bufferCapacity;
+
+  readingBuffer[slot] = reading;
+
+  if (bufferCount < bufferCapacity) {
+    bufferCount++;
+    return true;
+  } else {
+    bufferStart = (bufferStart + 1) % bufferCapacity;
+    diagnostics.overwrittenReadings++;
+    return false;
+  }
+}
+
+// Release `count` oldest readings stored in buffer
+void releaseOldestFromBuffer(uint8_t count) {
+
+  bufferStart = ((bufferStart + count) % bufferCapacity);
+
+  bufferCount -= count;
+}
+
+// ============================================================
 // PETREL
 // ============================================================
 
-// Build a measurement packet from the current batch
-bool buildMeasurementPacket(ByteWriter &writer) {
+// Build a measurement packet from the oldest `recordCount` number of readings in the buffer
+bool buildMeasurementPacket(ByteWriter &writer, uint8_t recordCount) {
 
-  static MeasurementRecord records[batchSize];
+  if (recordCount == 0 || recordCount > recordsPerPacket || recordCount > bufferCount) {
+    return false;
+  }
 
-  for (uint8_t i = 0; i < batchCount; i++) {
+  static MeasurementRecord records[recordsPerPacket];
+
+  for (uint8_t i = 0; i < recordCount; i++) {
 
     MeasurementRecord &record = records[i];
-    const SensorNodeReading &reading = batch[i];
+    const SensorNodeReading &reading = readingBuffer[(bufferStart + i) % bufferCapacity];
 
     record = {};
 
@@ -531,9 +597,7 @@ bool buildMeasurementPacket(ByteWriter &writer) {
     record.timestampValid = reading.timestampValid;
 
     bool readingsAdded =
-      addReading16(record, readingTypeTmp119Temperature, (uint8_t)reading.tmp119Error, (uint16_t)reading.tmp119Raw) &&
-      addReading16(record, readingTypeSht45Humidity, (uint8_t)reading.sht45Error, reading.sht45HumidityRaw) &&
-      addReading16(record, readingTypeSht45Temperature, (uint8_t)reading.sht45Error, reading.sht45TemperatureRaw);
+      addReading16(record, readingTypeTmp119Temperature, (uint8_t)reading.tmp119Error, (uint16_t)reading.tmp119Raw) && addReading16(record, readingTypeSht45Humidity, (uint8_t)reading.sht45Error, reading.sht45HumidityRaw) && addReading16(record, readingTypeSht45Temperature, (uint8_t)reading.sht45Error, reading.sht45TemperatureRaw);
 
     if (!readingsAdded) {
       return false;
@@ -542,6 +606,9 @@ bool buildMeasurementPacket(ByteWriter &writer) {
 
   uint64_t sendTimestampMs = 0;
   bool sendTimestampValid = readSensorClockMs(sendTimestampMs);
+
+  // Asked for on every send: without rate correction the sensor clock drifts by tens of ms between sends
+  bool timeSyncRequested = sendTimestampValid;
 
   return writeMeasurementPacket(
     writer,
@@ -552,7 +619,29 @@ bool buildMeasurementPacket(ByteWriter &writer) {
     sendTimestampValid,
     sessionId,  // Acquisition session: same as sender until records outlive a reboot
     records,
-    batchCount);
+    recordCount,
+    timeSyncRequested);
+}
+
+// Apply a Time sync from the hub, unless it answers a message from an earlier session, which used a different sensor clock
+bool applyTimeSync(const TimeSync &timeSync) {
+
+  if (timeSync.requestSessionId != sessionId) {
+    return false;
+  }
+
+  int64_t offsetMs = (int64_t)timeSync.arrivalUtcMs - (int64_t)timeSync.requestSendTimestampMs;
+
+  if (!timeSynced) {
+    timeSyncFirst = true;
+  }
+
+  timeSyncAdjustmentMs = timeSynced ? offsetMs - utcOffsetMs : 0;
+  utcOffsetMs = offsetMs;
+  timeSynced = true;
+  timeSyncReceived = true;
+
+  return true;
 }
 
 // Name of a NACK reason, for printing
@@ -772,7 +861,7 @@ bool sendPacket(const uint8_t *data, size_t length) {
 // DELIVERY
 // ============================================================
 
-// Wait up to waitMs for the hub's ACK or NACK to messageId, ignoring any other packet that arrives
+// Wait up to waitMs for the hub's ACK or NACK to messageId, applying any Time sync that arrives first and ignoring anything else
 ResponseResult waitForResponse(uint32_t messageId, uint32_t waitMs, uint8_t &nackReason) {
 
   uint32_t startMs = millis();
@@ -803,6 +892,16 @@ ResponseResult waitForResponse(uint32_t messageId, uint32_t waitMs, uint8_t &nac
       continue;
     }
 
+    // The hub sends its Time sync just before the ACK, so keep waiting afterwards
+    if (header.messageType == messageTypeTimeSync) {
+      TimeSync timeSync{};
+
+      if (decodeTimeSync(reader, timeSync) == DecodeOk) {
+        applyTimeSync(timeSync);
+      }
+      continue;
+    }
+
     if (header.messageType != messageTypeAck && header.messageType != messageTypeNack) {
       continue;
     }
@@ -828,7 +927,7 @@ ResponseResult waitForResponse(uint32_t messageId, uint32_t waitMs, uint8_t &nac
 }
 
 // Send the batch to the hub as one message, resending it until it is ACKed or the attempts run out
-DeliveryResult deliverBatch() {
+DeliveryResult deliverBatch(uint8_t recordCount) {
 
   uint8_t packet[maxPacketSize];
   DeliveryResult result = DeliveryResult::NoResponse;
@@ -841,7 +940,7 @@ DeliveryResult deliverBatch() {
     // Rebuilt on every attempt so the send timestamp is current; the message ID and records stay the same
     ByteWriter writer = { packet, sizeof(packet), 0, false };
 
-    if (!buildMeasurementPacket(writer)) {
+    if (!buildMeasurementPacket(writer, recordCount)) {
       Serial.println("WARNING: Measurement packet build failed.");
       return DeliveryResult::BuildFailed;
     }
@@ -854,19 +953,22 @@ DeliveryResult deliverBatch() {
       printHex(packet, writer.position);
     }
 
-    // Before a retry, wait a random extra amount
-    uint32_t waitMs = responseTimeoutMs;
-
-    if (attempt < maxSendAttempts) {
-      waitMs += esp_random() % (retryJitterMs + 1);
-    }
+    // Random gap before a retry
+    uint32_t jitterMs = (attempt < maxSendAttempts) ? esp_random() % (retryJitterMs + 1) : 0;
 
     uint32_t attemptStartMs = millis();
 
     bool delivered = sendPacket(packet, writer.position);
 
     uint8_t nackReason = 0;
-    ResponseResult response = waitForResponse(nextMessageId, waitMs, nackReason);
+    ResponseResult response = ResponseResult::Timeout;
+
+    // The hub can't reply to a frame its radio never received, so after a failed send skip listening and just leave the gap
+    if (delivered) {
+      response = waitForResponse(nextMessageId, responseTimeoutMs + jitterMs, nackReason);
+    } else {
+      delay(jitterMs);
+    }
 
     Serial.print("Attempt ");
     Serial.print(attempt);
@@ -910,10 +1012,12 @@ void setup() {
 
   Serial.begin(115200);
 
-  uint32_t wakeMs = millis();
+  wakeTimeMs = millis();
+  uint64_t sensorClockWakeupMs = 0;
+  bool sensorClockWakeupMsValid = readSensorClockMs(sensorClockWakeupMs);
 
   if (waitForSerial) {
-    while (!Serial && ((millis() - wakeMs) < waitForSerialTimeoutMs)) {
+    while (!Serial && ((millis() - wakeTimeMs) < waitForSerialTimeoutMs)) {
       delay(10);
     }
   }
@@ -939,19 +1043,29 @@ void setup() {
 
   bool timerWakeup = (wakeupCauses & BIT(ESP_SLEEP_WAKEUP_TIMER)) != 0;
 
-  // On a fresh startup or reset, clear the batch, diagnostics, measurement deadline, session ID, message ID, sequence count
+  // On a fresh startup or reset, clear the buffer, diagnostics, measurement deadline, session ID, message ID, sequence count and time sync
   if (!timerWakeup || sessionId == 0) {
-    batchCount = 0;
+    bufferStart = 0;
+    bufferCount = 0;
     diagnostics = NodeDiagnostics{};
     nextMeasurementMs = 0;
     sessionId = generateSessionId();
     nextMessageId = 1;
     nextSequence = 1;
+    timeSynced = false;
+    utcOffsetMs = 0;
   }
 
-  // Protect against an invalid retained batch count
-  if (batchCount > batchSize) {
-    batchCount = 0;
+  bool bootTimeKnown = timerWakeup && sensorClockWakeupMsValid && sensorClockSleepMsValid;
+  int64_t sensorClockBootTimeMs = 0;
+  if (bootTimeKnown) {
+    sensorClockBootTimeMs = ((int64_t)sensorClockWakeupMs - (int64_t)sensorClockSleepMs) - (int64_t)sleepTimeMs - (int64_t)wakeTimeMs;
+  }
+
+  // Protect against an invalid retained buffer count or start position
+  if (bufferCount > bufferCapacity || bufferStart >= bufferCapacity) {
+    bufferCount = 0;
+    bufferStart = 0;
   }
 
   // ----------------------------------------------------------
@@ -1006,11 +1120,22 @@ void setup() {
   Serial.print("Wake reason : ");
   Serial.println(timerWakeup ? "Deep sleep timer" : "Fresh startup / reset");
 
-  Serial.print("Batch       : ");
-  Serial.print(batchCount);
+  Serial.print("Boot time   : ");
+  if (bootTimeKnown) {
+    Serial.print(sensorClockBootTimeMs);
+    Serial.println(" ms");
+  } else {
+    Serial.println("N/A");
+  }
+
+  Serial.print("Buffer      : ");
+  Serial.print(bufferCount);
   Serial.print("/");
-  Serial.print(batchSize);
+  Serial.print(bufferCapacity);
   Serial.println(" stored");
+
+  Serial.print("Time sync   : ");
+  Serial.println(timeSynced ? "Synced to hub" : "Not synced");
 
   Serial.println();
   Serial.println("--- Sensor status ---");
@@ -1097,11 +1222,8 @@ void loop() {
   // STORE MEASUREMENT
   // ----------------------------------------------------------
 
-  if (batchCount < batchSize) {
-    batch[batchCount] = reading;
-    batchCount++;
-  } else {
-    Serial.println("WARNING: Batch full of unsent readings, this reading was not stored");
+  if (!writeToBuffer(reading)) {
+    Serial.println("WARNING: Buffer full, oldest reading overwritten");
   }
 
   // ----------------------------------------------------------
@@ -1110,9 +1232,9 @@ void loop() {
 
   Serial.println();
   Serial.print("--- Measurement ");
-  Serial.print(batchCount);
+  Serial.print(bufferCount);
   Serial.print("/");
-  Serial.print(batchSize);
+  Serial.print(bufferCapacity);
   Serial.println(" ---");
 
   Serial.print("Sequence    : ");
@@ -1173,56 +1295,60 @@ void loop() {
   // COMPLETED BATCH
   // ----------------------------------------------------------
 
-  if (batchCount == batchSize) {
+  if (bufferCount >= sendThreshold) {
 
     uint8_t invalidTemperatures = 0;
     uint8_t invalidHumidities = 0;
 
+    uint8_t sendCount = min(bufferCount, recordsPerPacket);
+
     Serial.println();
     Serial.println("========== BATCH READY ==========");
 
-    for (uint8_t i = 0; i < batchCount; i++) {
+    for (uint8_t i = 0; i < sendCount; i++) {
+
+      const SensorNodeReading &buffered = readingBuffer[(bufferStart + i) % bufferCapacity];
 
       Serial.print("Reading ");
       Serial.print(i + 1);
 
       Serial.print(" | Seq: ");
-      Serial.print(batch[i].sequence);
+      Serial.print(buffered.sequence);
 
       Serial.print(" | TMP119 raw: ");
 
-      if (batch[i].tmp119Valid) {
-        Serial.print(batch[i].tmp119Raw);
+      if (buffered.tmp119Valid) {
+        Serial.print(buffered.tmp119Raw);
       } else {
         Serial.print("N/A (");
-        Serial.print(sensorErrorText(batch[i].tmp119Error));
+        Serial.print(sensorErrorText(buffered.tmp119Error));
         Serial.print(")");
         invalidTemperatures++;
       }
 
       Serial.print(" | SHT45 RH raw: ");
 
-      if (batch[i].sht45Valid) {
-        Serial.print(batch[i].sht45HumidityRaw);
+      if (buffered.sht45Valid) {
+        Serial.print(buffered.sht45HumidityRaw);
       } else {
         Serial.print("N/A (");
-        Serial.print(sensorErrorText(batch[i].sht45Error));
+        Serial.print(sensorErrorText(buffered.sht45Error));
         Serial.print(")");
         invalidHumidities++;
       }
 
       Serial.print(" | SHT45 T raw: ");
 
-      if (batch[i].sht45Valid) {
-        Serial.print(batch[i].sht45TemperatureRaw);
+      if (buffered.sht45Valid) {
+        Serial.print(buffered.sht45TemperatureRaw);
       } else {
         Serial.print("N/A");
       }
 
       Serial.print(" | Timestamp: ");
 
-      if (batch[i].timestampValid) {
-        Serial.print(batch[i].timestampMs);
+      if (buffered.timestampValid) {
+        Serial.print(buffered.timestampMs);
         Serial.println(" ms");
       } else {
         Serial.println("N/A");
@@ -1262,48 +1388,66 @@ void loop() {
     Serial.print("Missed deadlines    : ");
     Serial.println(diagnostics.missedDeadlines);
 
+    Serial.print("Readings overwritten: ");
+    Serial.println(diagnostics.overwrittenReadings);
+
     Serial.println("=================================");
 
+    uint32_t radioStartMs = millis();
     // Send the batch to the hub; it is released only once the hub ACKs it
     if (initialiseRadio()) {
 
-      DeliveryResult delivery = deliverBatch();
+      DeliveryResult delivery = deliverBatch(sendCount);
 
       Serial.print("Delivery    : ");
 
       switch (delivery) {
         case DeliveryResult::Acked:
-          Serial.println("ACKed, batch released");
-          batchCount = 0;
+          Serial.println("ACKed, readings released");
+          releaseOldestFromBuffer(sendCount);
           break;
         case DeliveryResult::Nacked:
-          Serial.println("NACKed, batch kept");
+          Serial.println("NACKed, readings kept");
           break;
         case DeliveryResult::NoResponse:
-          Serial.println("No ACK, batch kept");
+          Serial.println("No ACK, readings kept");
           break;
         case DeliveryResult::BuildFailed:
-          Serial.println("Packet could not be built, batch discarded");
-          batchCount = 0;
+          Serial.println("Packet could not be built, readings discarded");
+          releaseOldestFromBuffer(sendCount);
           break;
+      }
+
+      Serial.print("Time sync   : ");
+
+      if (!timeSyncReceived) {
+        Serial.println("None received");
+      } else if (timeSyncFirst) {
+        Serial.println("Applied, first since startup");
+      } else {
+        Serial.print("Applied, offset changed by ");
+        Serial.print(timeSyncAdjustmentMs);
+        Serial.println(" ms");
       }
 
       // Every attempt above was the same message; the next transmission is a new one
       nextMessageId++;
     } else {
-      Serial.println("Delivery    : Radio unavailable, batch kept");
+      Serial.println("Delivery    : Radio unavailable, readings kept");
     }
 
     if (shutdownRadio()) {
+      uint32_t radioStopMs = millis();
       Serial.println("Radio shutdown successful.");
+      Serial.print("Radio awake time: ");
+      Serial.print(radioStopMs - radioStartMs);
+      Serial.println(" ms");
     }
   }
 
   // ----------------------------------------------------------
   // SLEEP SCHEDULING
   // ----------------------------------------------------------
-
-  Serial.flush();
 
   uint32_t sleepMs = measurementIntervalMs;
 
@@ -1333,6 +1477,17 @@ void loop() {
         delay(sleepMs);
         return;
       }
+
+      uint32_t sleepStartMs = millis();
+      Serial.print("Awake time: ");
+      Serial.print(sleepStartMs - wakeTimeMs);
+      Serial.println(" ms");
+
+      Serial.flush();
+
+      sensorClockSleepMsValid = readSensorClockMs(sensorClockSleepMs);
+
+      sleepTimeMs = sleepMs;
 
       esp_deep_sleep_start();
     }

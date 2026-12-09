@@ -10,7 +10,7 @@ Sensor node ─┼─ ESP-NOW (Petrel) ─▶ Hub
 Sensor node ─┘
 ```
 
-The sensor nodes spend most of their time in deep sleep to keep current draw to a minimum, waking on a fixed schedule to take measurements and sending them to the hub in batches. The hub checks and decodes each packet, converts the readings into real units and keeps UTC time with an RTC synced to GNSS. Barometric pressure is measured indoors at the hub, to minimise fluctuations from environmental variables like wind.
+The sensor nodes spend most of their time in deep sleep to keep current draw to a minimum, waking on a fixed schedule to take measurements and sending them to the hub in batches. The hub checks and decodes each packet, converts the readings into real units and keeps UTC time with an RTC synced to GNSS, which it shares with the sensor nodes so they all measure at the same moments. Barometric pressure is measured indoors at the hub, to minimise fluctuations from environmental variables like wind.
 
 ## Hardware
 
@@ -25,17 +25,18 @@ All of them are driven directly over I2C from their datasheets rather than throu
 
 ## Sketches
 
-| Sketch        | Purpose                                                                                                                                      |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Sensor_node` | Measures temperature and humidity every 10 s, holds readings in RTC memory through deep sleep and sends them in batches of three every 30 s. |
-| `Hub_node`    | Receives and decodes measurement packets, prints the readings in °C and %RH, and syncs the RTC to GNSS on a PPS edge every 6 hours           |
-| `TMP119_diag` | Test sketch for the TMP119's conversion modes and data-ready interrupt                                                                       |
-| `SHT45_diag`  | Test sketch for the SHT45's heater, comparing readings before and after a heater cycle to check the sensor recovers                          |
+| Sketch        | Purpose                                                                                                                                                                                                     |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Sensor_node` | Measures temperature and humidity every 10 s, on whole UTC multiples of the interval once synced to the hub, holds readings in RTC memory through deep sleep and sends them in batches of three every 30 s  |
+| `Hub_node`    | Receives and decodes measurement packets, dates each reading in UTC, prints the readings in °C and %RH, answers the nodes' time sync requests, and syncs the RTC to GNSS on a PPS edge every 6 hours        |
+| `TMP119_diag` | Test sketch for the TMP119's conversion modes and data-ready interrupt                                                                                                                                      |
+| `SHT45_diag`  | Test sketch for the SHT45's heater, comparing readings before and after a heater cycle to check the sensor recovers                                                                                         |
 
 ## Design notes
 
 - Each node generates a random 64-bit session ID on startup/reset. Messages are identified by node ID, session and message ID, and records by node ID, session and measurement sequence, which lets lost or duplicated data be detected across restarts or power losses.
-- Sensor nodes timestamp readings in milliseconds on their own clock and never need to know the time of day. Converting to UTC is the hub's job, using each packet's arrival and send times.
+- Sensor nodes timestamp readings in milliseconds on their own clock, and the hub converts them to UTC using each packet's arrival and send times.
+- Each sensor node asks the hub for the time with every send and uses it to schedule measurements on whole UTC multiples of the interval, so every node measures at the same moments. The hub replies with the UTC time the request arrived, so its own processing delay doesn't affect the sync.
 - Readings go over the air as raw measurements, as each sensor reports them, with a status byte per reading, and all unit conversion happens on the hub to keep the sensor nodes lightweight.
 - Measurements are scheduled against fixed deadlines rather than fixed delays, so the interval doesn't drift with processing time.
 
@@ -57,15 +58,13 @@ Built with Arduino IDE 2 and the Espressif ESP32 Arduino core 4.x. `Sensor_node`
 
 ## Status
 
-The sensor node and hub are working end to end, from measurement through to decoded readings printed on the hub.
+The sensor node and hub are working end to end. Readings are kept on the sensor node until the hub acknowledges them, with retries, and the hub skips duplicates and dates every reading in UTC. Sensor nodes measure in step with the hub's GNSS time.
 
 Still to do:
 
-- ACKs, NACKs, and retries, keeping each batch until it's acknowledged
-- Duplicate detection on the hub
-- UTC timestamps for each record
 - Storing readings on the hub
 - Buffering around 14 days of readings on the sensor node in case the hub is unreachable
+- Correcting each sensor node's clock rate, so timestamps and schedules stay accurate through long outages
 - ESP-NOW encryption
 - A display for the hub
 
