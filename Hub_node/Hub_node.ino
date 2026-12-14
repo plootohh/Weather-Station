@@ -7,6 +7,7 @@
 #include <Petrel.h>
 #include <PetrelReadings.h>
 #include <bootloader_random.h>
+#include <Preferences.h>
 
 // ============================================================
 // CONFIGURATION
@@ -18,15 +19,28 @@
 
 constexpr bool waitForSerial = true;  // Wait for a serial connection on startup
 constexpr uint32_t waitForSerialTimeoutMs = 5000;
-constexpr bool printTimekeeping = true;   // Print RTC and GNSS status every poll
-constexpr bool printPacketHex = true;     // Print the raw bytes of each received packet in hex
-constexpr uint32_t testDropAckEvery = 0;  // For testing - drops the ACK for every Nth message ID, set 0 to disable
+constexpr bool printTimekeeping = true;                 // Print RTC and GNSS status
+constexpr uint32_t timekeepingPrintIntervalMs = 10000;  // Interval between RTC and GNSS status prints, in milliseconds
+constexpr bool printPacketHex = false;                  // Print the raw bytes of each received packet in hex
+constexpr uint32_t testDropAckEvery = 0;                // For testing - drops the ACK for every Nth message ID, set 0 to disable
+
+// ---------------------
+// Serial output
+// ---------------------
+
+constexpr uint8_t labelWidth = 14;  // Width printed labels are padded to
 
 // ---------------------
 // Identity
 // ---------------------
 
 constexpr uint16_t nodeId = 1;  // Petrel node ID, unique per node
+
+// ---------------------
+// Constants
+// ---------------------
+
+constexpr float kelvinOffset = 273.15;
 
 // ---------------------
 // BMP581 (pressure)
@@ -105,6 +119,7 @@ constexpr uint32_t maxm10sMaxTimeAccNs = 500;  // Maximum tAcc accepted, in nano
 constexpr uint32_t gnssPollIntervalMs = 1000;  // Interval between NAV-PVT polls sent to the GNSS, in milliseconds
 constexpr uint32_t navPvtReplyTimeoutMs = 1500;
 constexpr uint32_t gnssCheckIntervalMs = 10;  // How often to check for a NAV-PVT reply while one is pending
+constexpr uint32_t altitudeSaveIntervalMs = 10 * 60 * 1000; // 10 mins
 
 // PPS pin connected to ESP32 GPIO 5
 constexpr uint8_t gnssPpsPin = 5;
@@ -166,6 +181,8 @@ struct NavPvtData {
   bool dateConfirmed;
   bool timeConfirmed;
   uint8_t numSV;
+  int32_t hMSL;
+  uint32_t vAcc;
 };
 
 // 1 peer table entry; the peer's node ID and MAC address
@@ -178,6 +195,11 @@ struct Peer {
 struct NodeHistory {
   uint64_t acquisitionSessionId;
   uint32_t lastSequence;
+};
+
+struct AltitudeSurvey {
+  int64_t totalHmslMm = 0;
+  uint32_t hmslReadingsCount = 0;
 };
 
 // ============================================================
@@ -220,6 +242,10 @@ uint32_t lastRtcSyncMs = 0;
 volatile uint32_t ppsCount = 0;
 volatile uint32_t lastPpsUs = 0;
 
+Preferences preferences;
+AltitudeSurvey altitudeSurvey{};
+uint32_t lastAltitudeSaveMs = 0;
+
 // RTC sync waiting for the next PPS, set up by handleNavPvt(), completed by checkRtcSync()
 bool rtcSyncPending = false;
 UtcDateTime rtcSyncTime{};     // UTC time to write when the next PPS arrives
@@ -233,6 +259,11 @@ uint32_t lastGnssPollMs = 0;  // Timestamp of last NAV-PVT poll sent to GNSS
 bool gnssPollPending = false;
 uint32_t lastGnssCheckMs = 0;
 
+// Whether the current GNSS poll's status gets printed, decided when the poll starts
+bool timekeepingPrintDue = false;
+bool timekeepingPrinted = false;  // Set after the first status print, so the first poll always prints
+uint32_t lastTimekeepingPrintMs = 0;
+
 QueueHandle_t packetQueue = nullptr;
 
 // ============================================================
@@ -244,7 +275,7 @@ bool scanI2CBus() {
 
   uint8_t i2cDevicesCount = 0;
 
-  Serial.print("Found       : ");
+  printLabel("Found");
 
   for (uint8_t i = 0x8; i <= 0x77; i++) {
 
@@ -696,6 +727,29 @@ void decodeNavPvt(const uint8_t *navPvtMsg, NavPvtData &navPvtStruct) {
   navPvtStruct.dateConfirmed = (payload[22] & navPvtDateConfirmedMask) != 0;
   navPvtStruct.timeConfirmed = (payload[22] & navPvtTimeConfirmedMask) != 0;
   navPvtStruct.numSV = payload[23];
+
+  navPvtStruct.hMSL = (int32_t)(((uint32_t)payload[39] << 24) | ((uint32_t)payload[38] << 16) | ((uint32_t)payload[37] << 8) | payload[36]);
+  navPvtStruct.vAcc = ((uint32_t)payload[47] << 24) | ((uint32_t)payload[46] << 16) | ((uint32_t)payload[45] << 8) | payload[44];
+}
+
+// Name of a NAV-PVT fix type, for printing
+const char *fixTypeText(uint8_t fixType) {
+  switch (fixType) {
+    case 0:
+      return "No fix";
+    case 1:
+      return "Dead reckoning only";
+    case 2:
+      return "2D fix";
+    case 3:
+      return "3D fix";
+    case 4:
+      return "GNSS + dead reckoning";
+    case 5:
+      return "Time only";
+    default:
+      return "Unknown fix type";
+  }
 }
 
 // PPS interrupt: count PPS pulses and record when the latest one arrived
@@ -730,7 +784,7 @@ void printRtcOffset() {
 
   uint8_t hundredths = 0;
 
-  Serial.print("RTC offset  : ");
+  printLabel("RTC offset");
 
   if (!readI2CRegisters(rv8803Address, rv8803HundredthsReg, &hundredths, 1)) {
     Serial.println("UNAVAILABLE (read failed)");
@@ -750,6 +804,9 @@ void printRtcOffset() {
         diffMs -= 1000;
       }
 
+      if (diffMs > 0) {
+        Serial.print("+");
+      }
       Serial.print(diffMs);
       Serial.print(" ms (RTC ");
       Serial.print(rtcMs);
@@ -783,16 +840,22 @@ void handleGnssFailure(SensorError error) {
   }
 }
 
-// Decode a NAV-PVT reply, set up an RTC sync when due, and print GNSS status if enabled
+// Decode a NAV-PVT reply, set up an RTC sync when due, and print GNSS status when due
 void handleNavPvt(const uint8_t *navPvtMsg) {
 
   if (!gnssResponding) {
-    Serial.println("GNSS        : Responding again");
+    printLabel("GNSS");
+    Serial.println("Responding again");
     gnssResponding = true;
   }
 
   NavPvtData navPvt{};
   decodeNavPvt(navPvtMsg, navPvt);
+
+  if (navPvt.gnssFixOk == true && navPvt.fixType == 3) {
+    altitudeSurvey.totalHmslMm += navPvt.hMSL;
+    altitudeSurvey.hmslReadingsCount++;
+  }
 
   navPvt.utc.weekday = calculateWeekday(navPvt.utc);
 
@@ -810,42 +873,58 @@ void handleNavPvt(const uint8_t *navPvtMsg) {
     rtcSyncPending = true;
   }
 
-  if (printTimekeeping) {
-    Serial.print("GNSS time   : ");
+  if (timekeepingPrintDue) {
+    printLabel("GNSS time");
     Serial.print(weekdayNamesShort[navPvt.utc.weekday]);
     Serial.print(" ");
     printUtcDateTime(navPvt.utc);
 
-    Serial.print("GNSS flags  : date ");
+    printLabel("GNSS fix");
+    Serial.print(fixTypeText(navPvt.fixType));
+    Serial.print(" | ");
+    Serial.print(navPvt.numSV);
+    Serial.print(" satellites | tAcc ");
+    Serial.print(navPvt.timeAccuracyNs);
+    Serial.print(" ns | ");
+    Serial.println(gnssTimeDateAccurate ? "accurate" : "not accurate");
+
+    printLabel("GNSS flags");
+    Serial.print("date ");
     Serial.print(navPvt.dateValid ? "Y" : "N");
     Serial.print(" | time ");
     Serial.print(navPvt.timeValid ? "Y" : "N");
     Serial.print(" | resolved ");
     Serial.print(navPvt.utcResolved ? "Y" : "N");
-    Serial.print(" | fix ");
+    Serial.print(" | fix OK ");
     Serial.print(navPvt.gnssFixOk ? "Y" : "N");
-    Serial.print(" | date confirmed ");
+    Serial.print(" | confirmed date ");
     Serial.print(navPvt.dateConfirmed ? "Y" : "N");
-    Serial.print(" | time confirmed ");
+    Serial.print(", time ");
     Serial.println(navPvt.timeConfirmed ? "Y" : "N");
 
-    Serial.print("GNSS status : ");
-    Serial.print(gnssTimeDateAccurate ? "accurate" : "not accurate");
-    Serial.print(" | tAcc ");
-    Serial.print(navPvt.timeAccuracyNs);
-    Serial.print(" ns | fix type ");
-    Serial.print(navPvt.fixType);
-    Serial.print(" | satellites ");
-    Serial.print(navPvt.numSV);
-    Serial.print(" | PPS count ");
-    Serial.print(ppsCount);
+    printLabel("GNSS height");
+    Serial.print(navPvt.hMSL / 1000.0f, 3);
+    Serial.print(" m (vAcc ");
+    Serial.print(navPvt.vAcc / 1000.0f, 3);
+    Serial.print(" m) | average ");
+    if (altitudeSurvey.hmslReadingsCount > 0) {
+      Serial.print((altitudeSurvey.totalHmslMm / altitudeSurvey.hmslReadingsCount) / 1000.0f, 3);
+      Serial.print(" m from ");
+      Serial.print(altitudeSurvey.hmslReadingsCount);
+      Serial.println(" fixes");
+    } else {
+      Serial.println("N/A (no 3D fix yet)");
+    }
 
+    printLabel("PPS");
     if (ppsCount > 0) {
-      Serial.print(" | last PPS ");
+      Serial.print("#");
+      Serial.print(ppsCount);
+      Serial.print(" | ");
       Serial.print((micros() - lastPpsUs) / 1000);
       Serial.println(" ms ago");
     } else {
-      Serial.println();
+      Serial.println("None received yet");
     }
   }
 }
@@ -865,7 +944,7 @@ void checkRtcSync() {
       rtcSynced = true;
       lastRtcSyncMs = millis();
 
-      Serial.print("RTC synced  : ");
+      printLabel("RTC synced");
       printUtcDateTime(rtcSyncTime);
     }
     rtcSyncPending = false;
@@ -974,19 +1053,17 @@ DecodeResult handleMeasurement(ByteReader &reader, NodeHistory &history, uint64_
     return payloadResult;
   }
 
-  Serial.print("Send time   : ");
+  printLabel("Batch");
+  Serial.print(batch.recordCount);
+  Serial.print(" records | sent at ");
   if (batch.sendTimestampValid) {
     Serial.print(batch.sendTimestampMs);
-    Serial.println(" ms");
+    Serial.print(" ms");
   } else {
-    Serial.println("N/A");
+    Serial.print("N/A");
   }
-
-  Serial.print("Acq session : ");
+  Serial.print(" | acq session ");
   Serial.println(batch.acquisitionSessionId, HEX);
-
-  Serial.print("Records     : ");
-  Serial.println(batch.recordCount);
 
   uint8_t newReadings = 0;
   uint8_t duplicateReadings = 0;
@@ -998,31 +1075,34 @@ DecodeResult handleMeasurement(ByteReader &reader, NodeHistory &history, uint64_
 
       duplicateReadings++;
 
-      Serial.print("Record ");
+      Serial.println();
+      Serial.print("  Record ");
       Serial.print(i + 1);
-      Serial.print(": sequence ");
+      Serial.print("/");
+      Serial.print(batch.recordCount);
+      Serial.print(" | seq ");
       Serial.print(record.sequence);
-      Serial.println(", duplicate, skipped");
+      Serial.println(" | duplicate, skipped");
       continue;
     }
 
     Serial.println();
-    Serial.print("Record ");
-    Serial.println(i + 1);
-
-    Serial.print("  Sequence  : ");
-    Serial.println(record.sequence);
-
-    Serial.print("  Timestamp : ");
+    Serial.print("  Record ");
+    Serial.print(i + 1);
+    Serial.print("/");
+    Serial.print(batch.recordCount);
+    Serial.print(" | seq ");
+    Serial.print(record.sequence);
+    Serial.print(" | node time ");
     if (record.timestampValid) {
       Serial.print(record.timestampMs);
-      Serial.println(" ms");
+      Serial.print(" ms");
     } else {
-      Serial.println("N/A");
+      Serial.print("N/A");
     }
+    Serial.print(" | ");
 
     // Reading time = arrival time - (send timestamp - reading timestamp)
-    Serial.print("  Time      : ");
     if (!arrivalKnown) {
       Serial.println("N/A (arrival time unknown)");
     } else if (!batch.sendTimestampValid || !record.timestampValid) {
@@ -1045,27 +1125,72 @@ DecodeResult handleMeasurement(ByteReader &reader, NodeHistory &history, uint64_
 
     uint16_t raw = 0;
 
-    Serial.print("  TMP119 T  : ");
-    if (getUsableReading(record, readingTypeTmp119Temperature, raw)) {
-      Serial.print(convertTmp119Temperature(raw), 2);
+    float tmp119Temperature = 0;
+    float sht45RelativeHumidity = 0;
+    float sht45Temperature = 0;
+    float vapourPressure = 0;
+
+    printRecordLabel("TMP119 T");
+    bool tmp119TemperatureOK = getUsableReading(record, readingTypeTmp119Temperature, raw);
+    if (tmp119TemperatureOK) {
+      tmp119Temperature = convertTmp119Temperature(raw);
+      Serial.print(tmp119Temperature, 2);
       Serial.println(" °C");
     }
 
-    Serial.print("  SHT45 RH  : ");
-    if (getUsableReading(record, readingTypeSht45Humidity, raw)) {
-      Serial.print(convertSht45Humidity(raw), 2);
+    printRecordLabel("SHT45 RH");
+    bool sht45RelativeHumidityOK = getUsableReading(record, readingTypeSht45Humidity, raw);
+    if (sht45RelativeHumidityOK) {
+      sht45RelativeHumidity = convertSht45Humidity(raw);
+      Serial.print(sht45RelativeHumidity, 2);
       Serial.println(" %RH");
     }
 
-    Serial.print("  SHT45 T   : ");
-    if (getUsableReading(record, readingTypeSht45Temperature, raw)) {
-      Serial.print(convertSht45Temperature(raw), 2);
+    printRecordLabel("SHT45 T");
+    bool sht45TemperatureOK = getUsableReading(record, readingTypeSht45Temperature, raw);
+    if (sht45TemperatureOK) {
+      sht45Temperature = convertSht45Temperature(raw);
+      Serial.print(sht45Temperature, 2);
       Serial.println(" °C");
     }
+
+    bool vapourPressureOK = (sht45RelativeHumidityOK && sht45TemperatureOK);
+    if (vapourPressureOK) {
+      vapourPressure = calculateVapourPressure(sht45Temperature, sht45RelativeHumidity);
+    }
+
+    printRecordLabel("Corrected RH");
+    if (vapourPressureOK && tmp119TemperatureOK) {
+      float correctedRH = calculateCorrectedRH(vapourPressure, tmp119Temperature);
+      Serial.print(correctedRH, 2);
+      Serial.println(" %RH");
+    } else {
+      Serial.println("N/A");
+    }
+
+    printRecordLabel("Dew point");
+    if (vapourPressureOK) {
+      float dewPoint = calculateDewPoint(vapourPressure);
+      Serial.print(dewPoint, 2);
+      Serial.println(" °C");
+    } else {
+      Serial.println("N/A");
+    }
+
+    printRecordLabel("Abs. humidity");
+    if (vapourPressureOK && tmp119TemperatureOK) {
+      float absoluteHumidity = calculateAbsoluteHumidity(vapourPressure, tmp119Temperature);
+      Serial.print(absoluteHumidity, 2);
+      Serial.println(" g/m³");
+    } else {
+      Serial.println("N/A");
+    }
+
     history.acquisitionSessionId = batch.acquisitionSessionId;
     history.lastSequence = record.sequence;
   }
-  Serial.print("Stored      : ");
+  Serial.println();
+  printLabel("Stored");
   Serial.print(newReadings);
   Serial.print(" new | ");
   Serial.print(duplicateReadings);
@@ -1078,33 +1203,30 @@ DecodeResult handleMeasurement(ByteReader &reader, NodeHistory &history, uint64_
 void handlePacket(const ReceivedPacket &packet) {
 
   Serial.println();
-  Serial.println("--- Packet received ---");
-
-  Serial.print("Sender MAC  : ");
-  printMac(packet.senderMac);
-
-  Serial.print("Length      : ");
-  Serial.print(packet.length);
-  Serial.println(" bytes");
-
-  Serial.print("RSSI        : ");
-  Serial.print(packet.rssi);
-  Serial.println(" dBm");
+  Serial.println("=== Packet received ===");
 
   uint64_t arrivalEpochMs = 0;
   UtcDateTime arrivalTime{};
 
   bool arrivalKnown = millisToEpochMs(packet.arrivalMs, arrivalEpochMs);
 
-  Serial.print("Arrived     : ");
+  printLabel("Arrived");
   if (arrivalKnown && epochMsToUtc(arrivalEpochMs, arrivalTime)) {
     printUtcDateTime(arrivalTime);
   } else {
     Serial.println("N/A");
   }
 
+  printLabel("From");
+  printMac(packet.senderMac);
+  Serial.print(" | RSSI ");
+  Serial.print(packet.rssi);
+  Serial.print(" dBm | ");
+  Serial.print(packet.length);
+  Serial.println(" bytes");
+
   if (printPacketHex) {
-    Serial.print("Packet hex  : ");
+    printLabel("Packet hex");
     printHex(packet.payload, packet.length);
   }
 
@@ -1120,22 +1242,19 @@ void handlePacket(const ReceivedPacket &packet) {
     Serial.println(")");
   } else {
 
-    Serial.print("Node ID     : ");
-    Serial.println(header.nodeId);
-
-    Serial.print("Session ID  : ");
-    Serial.println(header.senderSessionId, HEX);
-
-    Serial.print("Message ID  : ");
+    printLabel("Header");
+    Serial.print("node ");
+    Serial.print(header.nodeId);
+    Serial.print(" | session ");
+    Serial.print(header.senderSessionId, HEX);
+    Serial.print(" | message ");
     Serial.println(header.messageId);
 
-    Serial.print("Message type: ");
-    Serial.print(header.messageType);
-    Serial.print(" (");
+    printLabel("Message");
     Serial.print(messageTypeText(header.messageType));
-    Serial.println(")");
-
-    Serial.print("Payload     : ");
+    Serial.print(" (type ");
+    Serial.print(header.messageType);
+    Serial.print(") | payload ");
     Serial.print(header.payloadLength);
     Serial.println(" bytes");
 
@@ -1161,9 +1280,11 @@ void handlePacket(const ReceivedPacket &packet) {
             // Sent before the ACK, so it arrives while the node is still waiting for a reply
             if (result == DecodeOk && batch.timeSyncRequested) {
               if (!arrivalKnown) {
-                Serial.println("Time sync   : Not sent (arrival time unknown)");
+                printLabel("Time sync");
+                Serial.println("Not sent (arrival time unknown)");
               } else if (!batch.sendTimestampValid) {
-                Serial.println("Time sync   : Not sent (no send timestamp)");
+                printLabel("Time sync");
+                Serial.println("Not sent (no send timestamp)");
               } else if (!sendTimeSync(peer->mac, header, batch.sendTimestampMs, arrivalEpochMs)) {
                 Serial.println("WARNING: Time sync failed to send");
               }
@@ -1171,7 +1292,8 @@ void handlePacket(const ReceivedPacket &packet) {
 
             if (result == DecodeOk) {
               if (testDropAckEvery != 0 && header.messageId % testDropAckEvery == 0) {
-                Serial.println("ACK         : Dropped (test)");
+                printLabel("ACK");
+                Serial.println("Dropped (test)");
               } else if (!sendAck(peer->mac, header)) {
                 Serial.println("WARNING: ACK failed to send");
               }
@@ -1197,7 +1319,44 @@ void handlePacket(const ReceivedPacket &packet) {
     }
   }
 
-  Serial.println("---------------------------------");
+  Serial.println("=======================");
+}
+
+// ============================================================
+// HANDLE DATA
+// ============================================================
+
+float calculateSaturationVapourPressure(float temperature) {
+
+  return 6.112 * exp(17.62 * temperature / (243.12 + temperature));
+}
+
+float calculateVapourPressure(float temperature, float relativeHumidity) {
+
+  float saturationVapourPressure = calculateSaturationVapourPressure(temperature);
+
+  return (relativeHumidity / 100.0f) * saturationVapourPressure;
+}
+
+float calculateDewPoint(float vapourPressure) {
+
+  float L = log(vapourPressure / 6.112f);
+
+  return 243.12f * L / (17.62f - L);
+}
+
+float calculateCorrectedRH(float vapourPressure, float temperature) {
+
+  float saturationVapourPressure = calculateSaturationVapourPressure(temperature);
+
+  return 100 * vapourPressure / saturationVapourPressure;
+}
+
+float calculateAbsoluteHumidity(float vapourPressure, float temperature) {
+
+  float temperatureKelvin = temperature + kelvinOffset;
+
+  return 216.7 * vapourPressure / temperatureKelvin;
 }
 
 // ============================================================
@@ -1281,12 +1440,13 @@ bool sendAck(const uint8_t *destinationMac, const PacketHeader &header) {
     return false;
   }
 
-  Serial.print("ACK         : Sent (message ");
+  printLabel("ACK");
+  Serial.print("Sent (message ");
   Serial.print(nextMessageId);
   Serial.println(")");
 
   if (printPacketHex) {
-    Serial.print("ACK hex     : ");
+    printLabel("ACK hex");
     printHex(buffer, writer.position);
   }
 
@@ -1310,12 +1470,13 @@ bool sendTimeSync(const uint8_t *destinationMac, const PacketHeader &header, uin
     return false;
   }
 
-  Serial.print("Time sync   : Sent (message ");
+  printLabel("Time sync");
+  Serial.print("Sent (message ");
   Serial.print(nextMessageId);
   Serial.println(")");
 
   if (printPacketHex) {
-    Serial.print("Sync hex    : ");
+    printLabel("Time sync hex");
     printHex(buffer, writer.position);
   }
 
@@ -1339,14 +1500,15 @@ bool sendNack(const uint8_t *destinationMac, const PacketHeader &header, uint8_t
     return false;
   }
 
-  Serial.print("NACK        : Sent (message ");
+  printLabel("NACK");
+  Serial.print("Sent (message ");
   Serial.print(nextMessageId);
   Serial.print(", reason ");
   Serial.print(reason);
   Serial.println(")");
 
   if (printPacketHex) {
-    Serial.print("NACK hex    : ");
+    printLabel("NACK hex");
     printHex(buffer, writer.position);
   }
 
@@ -1400,6 +1562,25 @@ uint8_t convertFromBcd(uint8_t value) {
   return valueDecimal;
 }
 
+// Print a label padded with spaces to `labelWidth` characters, then ": ", so the values after it line up
+void printLabel(const char *label) {
+
+  Serial.print(label);
+
+  for (size_t i = strlen(label); i < labelWidth; i++) {
+    Serial.print(" ");
+  }
+
+  Serial.print(": ");
+}
+
+// Print a label indented under a record heading
+void printRecordLabel(const char *label) {
+
+  Serial.print("    ");
+  printLabel(label);
+}
+
 // Print a 0 before single-digit decimals
 void printTwoDigits(uint8_t num) {
 
@@ -1440,7 +1621,7 @@ void printUtcDateTime(const UtcDateTime &datetime) {
   Serial.println(" UTC");
 }
 
-// Print a MAC address as six colon-separated hex bytes
+// Print a MAC address as six colon-separated hex bytes, without ending the line
 void printMac(const uint8_t *mac) {
 
   for (uint8_t i = 0; i < 6; i++) {
@@ -1452,7 +1633,6 @@ void printMac(const uint8_t *mac) {
       Serial.print(":");
     }
   }
-  Serial.println();
 }
 
 // Days in each month of a non-leap year
@@ -1461,7 +1641,7 @@ constexpr uint8_t daysInMonth[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30
 // Days from the Unix epoch (1970-01-01) to 2000-01-01
 constexpr uint32_t daysFrom1970To2000 = 10957;
 
-// Days from 2000-01-01 to 2100-01-01, the range of years the RTC can hold
+// Days from 2000-01-01 to 2100-01-01 (range of years the RTC can hold)
 constexpr uint32_t daysFrom2000To2100 = 36525;
 
 // Return true if given year is a leap year
@@ -1517,7 +1697,7 @@ uint64_t utcToEpochMs(const UtcDateTime &datetime) {
   return total;
 }
 
-// Convert milliseconds since the Unix epoch back to a UTC date and time; returns false outside 2000 to 2099, the years the RTC can hold
+// Convert milliseconds since the Unix epoch back to a UTC date and time; returns false outside 2000 to 2099
 bool epochMsToUtc(uint64_t epochMs, UtcDateTime &datetime) {
 
   datetime.millisecond = epochMs % 1000;
@@ -1619,10 +1799,10 @@ void setup() {
   Serial.println();
   Serial.println("=========== HUB NODE ============");
 
-  Serial.print("Node ID     : ");
+  printLabel("Node ID");
   Serial.println(nodeId);
 
-  Serial.print("Session ID  : ");
+  printLabel("Session ID");
   Serial.println(sessionId, HEX);
 
   Wire.begin();
@@ -1647,7 +1827,7 @@ void setup() {
   UtcDateTime rtcDateTime{};
   bool rtcTimeOK = readRtcTime(rtcDateTime);
 
-  Serial.print("RTC time    : ");
+  printLabel("RTC time");
 
   if (rtcTimeOK) {
     Serial.print(weekdayNamesShort[rtcDateTime.weekday]);
@@ -1661,24 +1841,43 @@ void setup() {
   uint8_t rtcFlags = 0;
 
   if (!readI2CRegisters(rv8803Address, rv8803FlagReg, &rtcFlags, 1)) {
-    Serial.println("RTC flags   : UNAVAILABLE (read failed)");
+    printLabel("RTC flags");
+    Serial.println("UNAVAILABLE (read failed)");
   } else {
-    Serial.print("RTC V1F     : ");
+    printLabel("RTC V1F");
     Serial.println((rtcFlags & rv8803V1fMask) != 0 ? "SET (temperature compensation stopped)" : "Not set");
 
-    Serial.print("RTC V2F     : ");
+    printLabel("RTC V2F");
     Serial.println((rtcFlags & rv8803V2fMask) != 0 ? "SET (time data not valid)" : "Not set");
   }
 
   // Disable NMEA output on the GNSS I2C port, on every startup/reset
-  Serial.print("GNSS        : ");
+  printLabel("GNSS");
   Serial.println(disableNmea() ? "READY" : "UNAVAILABLE (configuration failed)");
 
   pinMode(gnssPpsPin, INPUT_PULLDOWN);
   attachInterrupt(digitalPinToInterrupt(gnssPpsPin), ppsInterrupt, RISING);
 
-  Serial.print("PPS         : GPIO ");
+  printLabel("PPS");
+  Serial.print("GPIO ");
   Serial.println(gnssPpsPin);
+
+  preferences.begin("survey", false);
+  size_t altitudeSurveyBytes = preferences.getBytes("AltitudeSurvey", &altitudeSurvey, sizeof(altitudeSurvey));
+  if (altitudeSurveyBytes != sizeof(altitudeSurvey)) {
+    altitudeSurvey = {};
+  }
+
+  printLabel("Height survey");
+  if (altitudeSurvey.hmslReadingsCount > 0) {
+    Serial.print("average ");
+    Serial.print((altitudeSurvey.totalHmslMm / altitudeSurvey.hmslReadingsCount) / 1000.0f, 3);
+    Serial.print(" m from ");
+    Serial.print(altitudeSurvey.hmslReadingsCount);
+    Serial.println(" fixes");
+  } else {
+    Serial.println("New survey");
+  }
 
   // ----------------------------------------------------------
   // BMP581
@@ -1714,7 +1913,7 @@ void setup() {
     }
   }
 
-  Serial.print("BMP581      : ");
+  printLabel("BMP581");
   Serial.println(bmp581Status);
 
   // Test measurement
@@ -1725,7 +1924,7 @@ void setup() {
 
     bool pressureOK = measurePressure(pressureRaw, pressureError);
 
-    Serial.print("Pressure    : ");
+    printLabel("Pressure");
 
     if (pressureOK) {
       Serial.print(pressureRaw / 6400.0f, 2);  // 1/64 Pa per LSB, then Pa to hPa
@@ -1746,16 +1945,16 @@ void setup() {
 
   const char *espNowStatus = startEspNow();
 
-  Serial.print("MAC address : ");
+  printLabel("MAC address");
   Serial.println(WiFi.STA.macAddress());
 
-  Serial.print("Channel     : ");
+  printLabel("Channel");
   Serial.println(WiFi.channel());
 
-  Serial.print("Status      : ");
+  printLabel("Status");
   Serial.println(espNowStatus);
 
-  Serial.print("Peers       : ");
+  printLabel("Peers");
   Serial.println(peerCount);
 
   Serial.println("=================================");
@@ -1795,7 +1994,12 @@ void loop() {
     if ((uint32_t)(millis() - lastGnssPollMs) >= gnssPollIntervalMs) {
       lastGnssPollMs = millis();
 
-      if (printTimekeeping) {
+      // Decided once per poll, so the RTC offset and the GNSS lines from its reply print together
+      timekeepingPrintDue = printTimekeeping && (!timekeepingPrinted || (uint32_t)(millis() - lastTimekeepingPrintMs) >= timekeepingPrintIntervalMs);
+
+      if (timekeepingPrintDue) {
+        timekeepingPrinted = true;
+        lastTimekeepingPrintMs = millis();
         printRtcOffset();
       }
 
@@ -1833,6 +2037,20 @@ void loop() {
         gnssPollPending = false;
         handleGnssFailure(gnssError);
         break;
+    }
+  }
+
+  if ((uint32_t)(millis() - lastAltitudeSaveMs) >= altitudeSaveIntervalMs) {
+    lastAltitudeSaveMs = millis();
+
+    size_t altitudeSurveyBytes = preferences.putBytes("AltitudeSurvey", &altitudeSurvey, sizeof(altitudeSurvey));
+    if (altitudeSurveyBytes != sizeof(altitudeSurvey)) {
+      Serial.println("WARNING: Altitude save failed.");
+    } else {
+      printLabel("Height survey");
+      Serial.print("Saved (");
+      Serial.print(altitudeSurvey.hmslReadingsCount);
+      Serial.println(" fixes)");
     }
   }
 }
